@@ -1,0 +1,108 @@
+# Example CI pipeline for PathScope.
+#
+# It does three things, in order:
+#   1. runs the unit test suite (no network, no dependencies),
+#   2. runs the built-in self-test,
+#   3. if a capture was attached to the run (artifact "pathscope-input"),
+#      analyses it with a policy gate and publishes JUnit + an HTML report.
+#
+# PathScope is passive: this workflow never contacts the targets in the
+# capture. Replace the artifact step with wherever your capture comes from
+# (proxy export, browser HAR, Postman collection, ...).
+name: pathscope
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests and self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run the unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Run the built-in self-test
+        run: python3 path_detector.py --no-banner --self-test
+      - name: Check the environment
+        run: python3 path_detector.py --no-banner --doctor
+
+  install:
+    name: Installer smoke test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install into a throwaway prefix
+        run: |
+          ./install.sh --dry-run --no-path
+          PREFIX="$RUNNER_TEMP/pathscope" ./install.sh --no-path
+      - name: Run the installed launcher
+        run: |
+          "$RUNNER_TEMP/pathscope/bin/pathscope" --version
+          "$RUNNER_TEMP/pathscope/bin/pathscope" --no-banner --self-test
+          echo 'https://a.test/?file=../../etc/passwd' \
+            | "$RUNNER_TEMP/pathscope/bin/pathscope" --no-banner -q --format json \
+            | grep -q '"candidates": 1'
+      - name: Uninstall
+        run: PREFIX="$RUNNER_TEMP/pathscope" ./install.sh --uninstall
+
+  triage:
+    name: Triage a capture (optional)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Download the capture artifact
+        id: capture
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: pathscope-input
+          path: input
+      - name: Analyse with a policy gate
+        if: steps.capture.outcome == 'success'
+        id: triage
+        # Reports are produced first, then the gate decides the job's outcome.
+        run: |
+          set +e
+          python3 path_detector.py \
+            -i input/capture.har \
+            --preset balanced \
+            --policy .pathscope/policy.json \
+            --output-format junit > pathscope-junit.xml
+          echo "gate=$?" >> "$GITHUB_OUTPUT"
+          python3 path_detector.py \
+            -i input/capture.har \
+            --preset balanced \
+            --policy .pathscope/policy.json \
+            --save-report pathscope-report.html --interactive \
+            --github-annotations
+          echo "annotations=$?" >> "$GITHUB_OUTPUT"
+      - name: Upload reports
+        if: steps.capture.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pathscope-reports
+          path: |
+            pathscope-junit.xml
+            pathscope-report.html
+      - name: Enforce the policy gate
+        if: steps.capture.outcome == 'success' && steps.triage.outputs.gate != '0'
+        run: |
+          echo "PathScope policy gate failed (exit ${{ steps.triage.outputs.gate }})." >&2
+          exit 1

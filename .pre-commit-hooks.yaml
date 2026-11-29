@@ -1,0 +1,28 @@
+# Pre-commit hook definitions (https://pre-commit.com).
+#
+#   repos:
+#     - repo: https://github.com/mrdineshpathro/pathscope
+#       rev: v2.2.0
+#       hooks:
+#         - id: pathscope-selftest
+#         - id: pathscope-no-new-high
+#
+# Both hooks are offline and read only the files listed by pre-commit.
+- id: pathscope-selftest
+  name: PathScope self-test
+  description: Verify the PathScope installation (parsing, scoring, escaping).
+  entry: python3 path_detector.py --no-banner --self-test
+  language: python
+  pass_filenames: false
+  always_run: true
+
+- id: pathscope-no-new-high
+  name: PathScope (no new high-confidence candidates)
+  description: >
+    Analyse the given captures and fail when a new high-confidence candidate
+    appears. Uses a reviewed ledger when one is provided, so a stable file does
+    not fail repeatedly.
+  entry: python3 path_detector.py --no-banner -q --policy '{"max_high": 0}' --top 5
+  language: python
+  files: \.(har|json|txt|xml|jsonl)$
+  types: [file]
