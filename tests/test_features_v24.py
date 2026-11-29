@@ -317,7 +317,9 @@ class TestCaptureDiff(TempDirMixin):
         )
         self.assertEqual(code, cli.EXIT_FINDINGS)
         payload = json.loads(out)
-        self.assertEqual(payload["version"], "2.4.0")
+        # Shape, not a pin: the payload must carry *a* version, and it must be
+        # the one this build reports. Pinning literals here broke on 2.5.
+        self.assertEqual(payload["version"], __version__)
         self.assertEqual(payload["network_requests_made"], 0)
         self.assertEqual([entry["parameter"] for entry in payload["added"]], ["extra"])
 
@@ -1008,8 +1010,9 @@ class TestIntegrationV24(TempDirMixin):
         ):
             self.assertIn(flag, help_text, f"{flag} missing from --help")
 
-    def test_version_is_2_4(self):
-        self.assertEqual(__version__, "2.4.0")
+    def test_version_is_at_least_2_4(self):
+        major, minor = __version__.split(".")[:2]
+        self.assertGreaterEqual((int(major), int(minor)), (2, 4))
 
     def test_self_describing_flags_exit_cleanly(self):
         for args in (

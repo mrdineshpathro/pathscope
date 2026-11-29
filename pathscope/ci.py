@@ -435,6 +435,89 @@ def _selftest_checks() -> List[tuple]:
             if os.path.exists(path):
                 os.unlink(path)
 
+    def route_shapes_collapse_identifiers() -> None:
+        from . import families
+
+        assert families.route_shape("/items/1/view") == "/items/{id}/view"
+        assert families.route_shape("/items/2/view") == "/items/{id}/view"
+        assert families.route_shape("/v2/items") == "/v2/items"
+
+    def sampling_is_reproducible() -> None:
+        from . import sampling, sources
+
+        requests = sources.load_url_lines(
+            [f"https://h{i % 3}.test/p/{i}?file=/a/b" for i in range(30)],
+            "url",
+            "selftest",
+        ).requests
+        first = sampling.sample(requests, 6, seed=99)
+        second = sampling.sample(requests, 6, seed=99)
+        assert first.size == 6, first.size
+        assert [r.url.raw for r in first.requests] == [
+            r.url.raw for r in second.requests
+        ], "the same seed must select the same subset"
+        other = sampling.sample(requests, 6, seed=100)
+        assert [r.url.raw for r in other.requests] != [
+            r.url.raw for r in first.requests
+        ], "a different seed should select a different subset"
+
+    def scope_wildcard_stays_in_one_label() -> None:
+        from . import scope as scope_module
+
+        parsed = scope_module.from_payload({"in_scope": ["*.a.test"]})
+        assert parsed.allows("api.a.test"), "api.a.test should be in scope"
+        assert not parsed.allows("deep.api.a.test"), "a wildcard must not cross a dot"
+        assert not parsed.allows("a.test"), "a wildcard must match a label"
+
+    def redaction_is_keyed_and_stable() -> None:
+        from . import redact
+
+        first = redact.build_map("selftest-key")
+        second = redact.build_map("selftest-key")
+        other = redact.build_map("another-key")
+        name = first.pseudonym("a.test")
+        assert name == second.pseudonym("a.test"), "same key must give the same name"
+        assert name != other.pseudonym("a.test"), "a different key must differ"
+        assert "a.test" not in name, "the pseudonym must not contain the host"
+
+    def spec_templates_match_one_segment() -> None:
+        from . import openapi
+
+        spec = openapi.parse_spec(
+            {
+                "openapi": "3.0.0",
+                "info": {"title": "t", "version": "1"},
+                "paths": {"/d/{id}/v": {"get": {}}},
+            }
+        )
+        assert len(spec.operations) == 1, "one operation expected"
+
+    def pr_comment_states_the_truth() -> None:
+        from . import detector, prcomment, sources
+
+        report = detector.analyze_requests(
+            sources.load_url_lines(
+                ["https://a.test/view?file=../../etc/passwd"], "url", "selftest"
+            ).requests,
+            detector.AnalysisOptions(),
+        )
+        comment = prcomment.render_comment(report, exit_code=0)
+        assert comment.body.startswith(prcomment.MARKER), "marker must come first"
+        if report.findings:
+            assert "no new candidates" not in comment.body, (
+                "a report with findings must not claim there are none"
+            )
+
+    def completion_tracks_the_parser() -> None:
+        from . import completion, cli
+
+        parser = cli.build_parser()
+        script = completion.render("bash", parser)
+        assert "--redact-hosts" in script, "completion must mention --redact-hosts"
+        assert "--cluster" in script, "completion must mention --cluster"
+        flags = completion.collect_flags(parser)
+        assert len(flags) > 50, f"expected many flags, found {len(flags)}"
+
     return [
         ("banner strings are exact", banner_exact),
         ("URLs are parsed locally", url_parse),
@@ -458,6 +541,13 @@ def _selftest_checks() -> List[tuple]:
         ("term packs reject regular expressions", term_packs_reject_regex),
         ("project paths stay inside the project", project_paths_stay_inside),
         ("calibration obeys its own bounds", calibration_uses_the_rules_it_documents),
+        ("route shapes collapse identifiers", route_shapes_collapse_identifiers),
+        ("sampling is reproducible", sampling_is_reproducible),
+        ("scope wildcards stay in one label", scope_wildcard_stays_in_one_label),
+        ("redaction is keyed and stable", redaction_is_keyed_and_stable),
+        ("a spec template matches one segment", spec_templates_match_one_segment),
+        ("the PR comment states the truth", pr_comment_states_the_truth),
+        ("completion tracks the parser", completion_tracks_the_parser),
     ]
 
 

@@ -133,6 +133,8 @@ class Report:
     rules: Dict[str, int] = field(default_factory=dict)
     rules_source: str = ""
     name_lang: Tuple[str, ...] = ()
+    #: Set by ``--redact-hosts`` so renderers can say hosts are pseudonyms.
+    hosts_redacted: bool = False
 
     @property
     def candidate_count(self) -> int:

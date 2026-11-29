@@ -64,14 +64,24 @@ reviewing for path-traversal risk.**
 33. [Project files](#project-files)
 34. [Reviewed-aware CI](#reviewed-aware-ci)
 35. [Acceptance expiry](#acceptance-expiry)
-36. [Exit codes](#exit-codes)
-37. [Detection rules](#detection-rules)
-38. [Configuration file](#configuration-file)
-39. [Tests](#tests)
-40. [Project layout](#project-layout)
-41. [Limitations](#limitations)
-42. [FAQ](#faq)
-43. [Authorization and legal](#authorization-and-legal)
+36. [Path families](#path-families)
+37. [Review queue](#review-queue)
+38. [Scope files](#scope-files)
+39. [Deterministic sampling](#deterministic-sampling)
+40. [API description matching](#api-description-matching)
+41. [Policy shadow mode](#policy-shadow-mode)
+42. [Work-item export](#work-item-export)
+43. [Pull-request comments](#pull-request-comments)
+44. [Host redaction](#host-redaction)
+45. [Shell completion](#shell-completion)
+46. [Exit codes](#exit-codes)
+47. [Detection rules](#detection-rules)
+48. [Configuration file](#configuration-file)
+49. [Tests](#tests)
+50. [Project layout](#project-layout)
+51. [Limitations](#limitations)
+52. [FAQ](#faq)
+53. [Authorization and legal](#authorization-and-legal)
 
 ---
 
@@ -316,7 +326,7 @@ Example terminal output (values hidden):
 
 ```console
 $ python3 path_detector.py --url 'https://example.test/view?file=report.pdf'
-PathScope 2.4.0 - passive path-parameter triage
+PathScope 2.5.0 - passive path-parameter triage
 ----------------------------------------------------------------
 GitHub: https://github.com/mrdineshpathro
 Instagram: https://www.instagram.com/mr_dineshpatro
@@ -1373,6 +1383,296 @@ schema version is bumped to 2.
 
 ---
 
+## Path families
+
+Two hundred candidates are rarely two hundred decisions. `--cluster` groups
+them into **route shapes**, so you review the pattern once:
+
+```sh
+pathscope -i capture.har --cluster
+```
+
+```
+4 candidate(s) collapsed into 4 family/families.
+
+    #  score  conf    rows  family
+    1     73  high       1  a.test/view  [query] file
+    2     53  medium     1  a.test/items/{id}/view  [query] image
+    3     53  medium     1  b.test/list  [query] template
+```
+
+Identifier-looking path segments become `{id}`. Version prefixes are **kept**,
+because `v2` is a different surface and hiding it would defeat the purpose.
+
+A family is a **view, not a merge**. Every row keeps its own fingerprint, and a
+review still covers one endpoint. That is deliberate: collapsing fingerprints
+would let one acceptance silently cover endpoints nobody looked at.
+
+Note that with the default `--dedupe-by path`, three URLs that differ only by
+an identifier already collapse into one finding with `occurrences: 3` before
+clustering runs. Use `--dedupe-by none` to keep them as separate rows.
+
+---
+
+## Review queue
+
+`--queue` answers a different question from "what scored highest": *what should
+I look at next?* It only contains work that is still open, and it accounts for
+how much a single decision covers.
+
+```sh
+pathscope -i capture.har --ledger reviews.db --queue --queue-limit 10
+```
+
+```
+    1. [ 73] a.test/view  [query] file  (high, 1 row(s))
+       priority 0.85  open  -- score 73/100, seen 3 time(s), high-confidence evidence
+    2. [ 53] b.test/list  [query] template  (medium, 1 row(s))
+       priority 0.55  open  -- score 53/100, primary rule name-exact
+
+Ordering = 0.55*score + 0.30*leverage + 0.15*confidence.
+```
+
+* **Novelty** — known and already-reviewed rows are excluded; `--queue-all`
+  puts them back.
+* **Leverage** — how many endpoints one decision covers (family size, or the
+  occurrence count after dedupe).
+* **Confidence** — high-confidence evidence ranks above low at equal score.
+
+The weights are printed with the queue so the ordering is auditable. The queue
+only orders work; it never records a decision.
+
+---
+
+## Scope files
+
+A scan is only meaningful inside a boundary somebody wrote down. `--scope-file`
+declares it, and it is applied **before analysis**, so out-of-scope requests
+never become findings:
+
+```sh
+pathscope --init-scope scope.json     # starter file
+pathscope -i capture.har --scope-file scope.json
+```
+
+```json
+{
+  "scope": "acme-api assessment",
+  "version": 1,
+  "in_scope": ["api.acme.test", "*.acme.test", "acme.test/app/*"],
+  "out_of_scope": ["legacy.acme.test", "*.vendor.test"]
+}
+```
+
+| Pattern | Matches |
+|---|---|
+| `api.acme.test` | that host exactly |
+| `*.acme.test` | one label only (`api.` yes, `deep.api.` **no**) |
+| `**.acme.test` | any number of labels |
+| `acme.test/app/*` | that host, one path segment |
+
+Rules that matter:
+
+* a pattern containing `/` matches `host/path`, otherwise it matches the host;
+* `out_of_scope` always wins — doubt resolves to exclusion;
+* an empty `in_scope` means "everything not explicitly excluded";
+* a file with **neither** list is rejected, because an empty scope that
+  silently means "everything" is the one typo this must not allow;
+* whitelisting is refused for URLs: write `a.test`, not `https://a.test`.
+
+Dropped requests are always counted out loud, even under `--quiet`, and a
+scope that drops everything says so instead of reporting "no input".
+
+A scope file records **intent**, not permission. Holding one authorises
+nothing; see [Authorization and legal](#authorization-and-legal).
+
+---
+
+## Deterministic sampling
+
+Large captures take time and produce reports nobody reads. `--sample` analyses
+a subset — and the same subset every time:
+
+```sh
+pathscope -i huge.har --sample 500 --sample-seed 7
+# pathscope: sampled 500 of 41230 request(s) (1.2%) with seed 7 across 12 stratum/strata
+```
+
+Why it is trustworthy:
+
+* **Reproducible** — selection is SHA-256 over `seed + request identity`, not
+  Python's `hash()`, whose value changes per process.
+* **Stratified** — proportional to host (default), `--sample-by source`, or
+  `--sample-by none`. Every non-empty stratum gets at least one slot when the
+  budget allows, because a rare host is exactly the one worth looking at.
+* **Stable** — sampling by hash means adding entries to a capture does not
+  reshuffle the entries already chosen.
+* **Blind to values** — the sampling key excludes parameter values and scores,
+  so the data cannot steer the sampler.
+
+The seed and coverage always appear on stderr, so a sampled run can never be
+mistaken for a complete one.
+
+---
+
+## API description matching
+
+If the repository already contains an OpenAPI or Swagger document, `--openapi`
+compares the report against it:
+
+```sh
+pathscope -i capture.har --openapi api/openapi.json
+```
+
+```
+spec      : Acme 1.0 [openapi] from api/openapi.json
+operations: 2 described
+coverage  : 3 finding(s) on described endpoints, 1 on undocumented ones (75.0% described)
+
+Undocumented endpoints (1)
+  GET    b.test/list  [query] template  (score 53)
+
+Parameters the spec does not declare (1)
+  GET /view                                download  [query] (score 53)
+```
+
+Two different questions, both useful: an endpoint nobody documented is where
+undocumented behaviour lives, and a parameter the spec forgot is what the code
+reads anyway.
+
+`server`/`basePath` prefixes are applied, `{name}` templates match one segment,
+and request-body properties count as declared parameters. **JSON only** — a
+YAML document is refused with an explanation rather than half-parsed, because a
+partial parse of an API description produces confident nonsense.
+
+---
+
+## Policy shadow mode
+
+Adopting a policy is usually a one-way door: the first red build teaches
+everyone to add an exception. Shadow mode reports what a *proposed* policy would
+do without letting it fail anything:
+
+```sh
+pathscope -i capture.har --policy current.json --policy-shadow proposed.json
+```
+
+```
+active: current.json
+  verdict : would pass
+proposed.json: proposed.json
+  verdict : WOULD FAIL
+  counted : 3 finding(s) (high 1, medium 2, low 0)
+  violated: max_high=0 exceeded (1 found)
+  by rule : name-exact x3
+Difference
+  proposed.json: would fail where the active policy passes
+```
+
+The exit code stays 0 whatever the shadow says, the report is never filtered by
+it, and it can be repeated. Watch a candidate gate for a week, then adopt it by
+moving the file to `--policy`.
+
+---
+
+## Work-item export
+
+Findings only help once they land where work happens. `--export-ticket` writes
+one Markdown work item per family (or per candidate):
+
+```sh
+pathscope -i capture.har --export-ticket tickets/
+pathscope -i capture.har --export-ticket tickets/ --ticket-per-candidate
+```
+
+Each file carries the evidence table, the scoring reasons, the playbook's
+confirm-by-hand and fix steps, the fingerprint, and the `--ledger` command that
+records a decision. `INDEX.md` lists them all.
+
+Filenames are derived from host, route and parameter, so re-running overwrites
+the same ticket instead of piling up duplicates.
+
+**Values are never written to a ticket**, even with `--show-values`: a ticket is
+going to be pasted somewhere with different access controls than the terminal
+it came from.
+
+---
+
+## Pull-request comments
+
+`--pr-comment` writes a Markdown summary sized for a PR thread:
+
+```sh
+pathscope -i capture.har --pr-comment comment.md --run-id "$GITHUB_RUN_ID"
+```
+
+```markdown
+<!-- pathscope:comment -->
+
+**PathScope: 4 new candidate(s) need review** (best score 73/100, high confidence).
+
+`5` request(s) · `7` parameter(s) · `4` candidate(s) at score ≥ 25 · ...
+
+| score | host | resource | parameter | location |
+|---:|---|---|---|---|
+| 73 | a.test | https://a.test/view | `file` | query |
+```
+
+* The **marker** line lets a workflow find and update its previous comment
+  instead of stacking a new one on every push.
+* The **verdict** follows the report, never a caller's guess: a comment that
+  says "no new candidates" above a table of four is worse than no comment.
+* The output is **budgeted** (~5.5 KB by default, well under GitHub's limit)
+  and truncates by whole rows, always saying how many were left out.
+* Pipes are escaped so a parameter name cannot break the table.
+* No timestamp in the body, so a diff shows what actually changed.
+
+---
+
+## Host redaction
+
+A report names hosts and paths. That is fine on the capture machine and not
+fine in a ticket, a slide, or a vendor email.
+
+```sh
+pathscope -i capture.har --redact-hosts
+python3 path_detector.py --redact-hosts --redact-key "$TEAM_SHARE_KEY" ...
+```
+
+Every host becomes a stable pseudonym (`host-c137d9f4`), in every format and in
+every artefact written by that run — reports, tickets, PR comments and bundles.
+
+| Property | Behaviour |
+|---|---|
+| stability | the same host is the same pseudonym throughout the run |
+| with `--redact-key` | stable **across** runs, so two reports still correlate |
+| without a key | a random per-run key: pseudonyms are useless outside the report |
+| keyed, not hashed | it is HMAC-SHA-256, so a short hostname cannot be reversed by guessing |
+| paths | untouched — `/items/8811/view` still reads as a route |
+| ports | preserved (`:8443` survives) |
+| `localhost` | left alone |
+| fingerprints | **unchanged** — they are opaque, and rewriting them would invalidate every baseline and ledger row |
+
+Redaction is always announced on stderr, even with `--quiet`.
+
+---
+
+## Shell completion
+
+```sh
+pathscope --completion bash  > /etc/bash_completion.d/pathscope
+pathscope --completion zsh   > "${fpath[1]}/_pathscope"
+pathscope --completion fish  > ~/.config/fish/completions/pathscope.fish
+pathscope --completion powershell >> $PROFILE
+```
+
+The script is **generated from the real argument parser**, not maintained by
+hand, so it cannot drift: a flag added to the parser appears in completion the
+moment it exists, or nowhere at all. Value choices (`--format`, `--ledger-status`,
+`--sample-by`, …) are completed from the parser's own `choices`.
+
+---
+
 ## Exit codes
 
 | Code | Meaning |
@@ -1504,6 +1804,17 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
                          [--ledger-expire DURATION] [--ledger-stale]
                          [--ledger-refresh] [--policy-include-reviewed]
                          [--show-project] [--init-project DIR] [--no-project]
+                         [--cluster] [--queue] [--queue-limit N] [--queue-all]
+                         [--policy-shadow FILE] [--sample N] [--sample-seed K]
+                         [--sample-by {host,source,none}]
+                         [--scope-file FILE] [--init-scope FILE]
+                         [--openapi FILE] [--openapi-json]
+                         [--export-ticket DIR] [--ticket-per-candidate]
+                         [--ticket-limit N]
+                         [--pr-comment FILE] [--run-id TEXT] [--pr-rows N]
+                         [--redact-hosts] [--redact-key SECRET]
+                         [--redact-prefix TEXT] [--redact-length N]
+                         [--completion SHELL]
 ```
 
 | Option | Description |
@@ -1594,6 +1905,29 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
 | `--show-project` | Show the discovered project file and what it supplies, then exit. |
 | `--init-project DIR` | Write `DIR/.pathscope/project.json` and exit. |
 | `--no-project` | Ignore any `.pathscope/project.json` above the working directory. |
+| `--cluster` | Collapse candidates into path families and review once per shape. |
+| `--queue` | Print unreviewed work ordered by score, novelty and leverage. |
+| `--queue-limit N` | Items to show with `--queue` (default 20; 0 = all). |
+| `--queue-all` | With `--queue`, include known and reviewed candidates. |
+| `--policy-shadow FILE` | Evaluate a proposed policy without failing the build; repeatable. |
+| `--sample N` | Analyse a deterministic subset of N requests (0 = everything). |
+| `--sample-seed K` | Seed for `--sample`; the same seed always selects the same subset. |
+| `--sample-by KEY` | Stratify `--sample` by `host` (default), `source` or `none`. |
+| `--scope-file FILE` | JSON file declaring in-scope and out-of-scope hosts. |
+| `--init-scope FILE` | Write a starter scope file and exit. |
+| `--openapi FILE` | Compare findings against a local OpenAPI/Swagger JSON file. |
+| `--openapi-json` | With `--openapi`, emit the comparison as JSON. |
+| `--export-ticket DIR` | Write one Markdown work item per family into DIR. |
+| `--ticket-per-candidate` | With `--export-ticket`, one ticket per candidate. |
+| `--ticket-limit N` | With `--export-ticket`, write at most N tickets (0 = all). |
+| `--pr-comment FILE` | Write a compact Markdown summary for a pull-request comment. |
+| `--run-id TEXT` | Identifier written into `--pr-comment` so CI can update in place. |
+| `--pr-rows N` | Table rows in `--pr-comment` (default 10). |
+| `--redact-hosts` | Replace every host with a stable pseudonym in all outputs. |
+| `--redact-key SECRET` | Key for `--redact-hosts` so pseudonyms are stable across runs. |
+| `--redact-prefix TEXT` | Prefix for `--redact-hosts` pseudonyms (default `host-`). |
+| `--redact-length N` | Hex characters in `--redact-hosts` pseudonyms (default 8). |
+| `--completion SHELL` | Print a completion script generated from the parser (`bash`/`zsh`/`fish`/`powershell`). |
 | `-q, --quiet` | Suppress warnings and the stderr summary. |
 | `--no-color` | Disable colour on terminals. |
 | `--no-banner` | Suppress the startup banner. |
@@ -1654,7 +1988,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/test_path_detector.py
 ```
 
-514 tests cover exactly the behaviours this tool promises:
+636 tests cover exactly the behaviours this tool promises:
 
 | Area | What is asserted |
 |---|---|
@@ -1699,6 +2033,16 @@ python3 tests/test_path_detector.py
 | Calibration | recall/fp bounds, thin-evidence guard, scoreless rows excluded |
 | Project files | upward discovery, containment, precedence, `--no-project` |
 | Reviewed CI | SARIF suppressions, JUnit `<skipped>`, policy include/exclude |
+| Path families | route shapes, identifiers vs words, versions, no fingerprint merge |
+| Review queue | ordering, novelty exclusion, leverage via size and occurrences |
+| Scope files | wildcard breadth, exclusion precedence, empty-scope refusal |
+| Sampling | reproducibility, stratification, stability, order preservation |
+| API matching | templates, base paths, body properties, YAML refusal |
+| Shadow mode | never fails the build, repeatable, side-effect free |
+| Work items | per-family vs per-candidate, no values, stable filenames |
+| PR comment | marker, honest verdict, row budget, pipe escaping |
+| Redaction | keyed stability, paths preserved, fingerprints untouched |
+| Completion | all four shells, bash syntax, tracks new parser flags |
 
 ---
 
@@ -1740,13 +2084,24 @@ pathscope/
 │   ├── termpacks.py            # shareable literal term packs
 │   ├── calibrate.py            # ledger-driven score calibration
 │   ├── project.py              # .pathscope/project.json discovery
+│   ├── families.py             # route-shape clustering
+│   ├── queue.py                # prioritised review queue
+│   ├── scope.py                # authorisation scope files
+│   ├── sampling.py             # deterministic stratified sampling
+│   ├── openapi.py              # OpenAPI/Swagger comparison
+│   ├── shadow.py               # policy shadow evaluation
+│   ├── tickets.py              # work-item export
+│   ├── prcomment.py            # pull-request comment renderer
+│   ├── redact.py               # host pseudonymisation
+│   ├── completion.py           # generated shell completion
 │   └── __main__.py             # enables `python3 -m pathscope`
 ├── tests/
 │   ├── test_path_detector.py   # core suite (offline)
 │   ├── test_features.py        # end-to-end feature suite
 │   ├── test_features_v22.py    # 2.2 regression suite
 │   ├── test_features_v23.py    # 2.3 feature suite (one class per feature)
-│   └── test_features_v24.py    # 2.4 feature suite (one class per feature)
+│   ├── test_features_v24.py    # 2.4 feature suite (one class per feature)
+│   └── test_features_v25.py    # 2.5 feature suite (one class per feature)
 ├── install.sh                  # POSIX one-command installer
 ├── install.cmd                 # Windows installer
 ├── Dockerfile                  # slim, unprivileged, --self-test healthcheck

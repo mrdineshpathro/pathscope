@@ -14,7 +14,7 @@ The package is deliberately conservative:
 from __future__ import annotations
 
 PROGRAM = "PathScope"
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 # Displayed on every start. These are never opened and never requested.
 GITHUB_URL = "https://github.com/mrdineshpathro"

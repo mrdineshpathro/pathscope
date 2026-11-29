@@ -34,6 +34,16 @@ from .presets import (
     resolve_preset,
 )
 from . import presets as presets_module
+from . import completion as completion_module
+from . import families as families_module
+from . import openapi as openapi_module
+from . import prcomment as prcomment_module
+from . import queue as queue_module
+from . import redact as redact_module
+from . import sampling as sampling_module
+from . import scope as scope_module
+from . import shadow as shadow_module
+from . import tickets as tickets_module
 from dataclasses import replace
 from .naming import describe_languages, parse_languages
 from . import ci as ci_module
@@ -671,6 +681,139 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="ignore any .pathscope/project.json above the working directory",
     )
+
+    v25 = parser.add_argument_group("review workflow and safe sharing")
+    v25.add_argument(
+        "--cluster",
+        action="store_true",
+        help="collapse candidates into path families and review once per shape",
+    )
+    v25.add_argument(
+        "--queue",
+        action="store_true",
+        help="print unreviewed work ordered by score, novelty and leverage",
+    )
+    v25.add_argument(
+        "--queue-limit",
+        type=int,
+        default=20,
+        metavar="N",
+        help="items to show with --queue (default 20; 0 for all)",
+    )
+    v25.add_argument(
+        "--queue-all",
+        action="store_true",
+        help="with --queue, include known and reviewed candidates",
+    )
+    v25.add_argument(
+        "--policy-shadow",
+        metavar="FILE",
+        action="append",
+        default=[],
+        help="evaluate a proposed policy without failing the build (repeatable)",
+    )
+    v25.add_argument(
+        "--sample",
+        type=int,
+        default=0,
+        metavar="N",
+        help="analyse a deterministic subset of N requests (0 = everything)",
+    )
+    v25.add_argument(
+        "--sample-seed",
+        type=int,
+        default=sampling_module.DEFAULT_SEED,
+        metavar="K",
+        help="seed for --sample; the same seed always selects the same subset",
+    )
+    v25.add_argument(
+        "--sample-by",
+        choices=("host", "source", "none"),
+        default="host",
+        help="stratum for --sample (default: host)",
+    )
+    v25.add_argument(
+        "--scope-file",
+        metavar="FILE",
+        help="JSON file declaring in-scope and out-of-scope hosts",
+    )
+    v25.add_argument(
+        "--init-scope",
+        metavar="FILE",
+        help="write a starter scope file and exit",
+    )
+    v25.add_argument(
+        "--openapi",
+        metavar="FILE",
+        help="compare findings against a local OpenAPI/Swagger JSON file",
+    )
+    v25.add_argument(
+        "--openapi-json",
+        action="store_true",
+        help="with --openapi, emit the comparison as JSON",
+    )
+    v25.add_argument(
+        "--export-ticket",
+        metavar="DIR",
+        help="write one Markdown work item per family (or candidate) into DIR",
+    )
+    v25.add_argument(
+        "--ticket-per-candidate",
+        action="store_true",
+        help="with --export-ticket, one ticket per candidate instead of per family",
+    )
+    v25.add_argument(
+        "--ticket-limit",
+        type=int,
+        default=0,
+        metavar="N",
+        help="with --export-ticket, write at most N tickets (0 = all)",
+    )
+    v25.add_argument(
+        "--pr-comment",
+        metavar="FILE",
+        help="write a compact Markdown summary suitable for a pull-request comment",
+    )
+    v25.add_argument(
+        "--run-id",
+        metavar="TEXT",
+        help="identifier written into --pr-comment so a CI job can update in place",
+    )
+    v25.add_argument(
+        "--pr-rows",
+        type=int,
+        default=prcomment_module.DEFAULT_ROWS,
+        metavar="N",
+        help="table rows in --pr-comment (default 10)",
+    )
+    v25.add_argument(
+        "--redact-hosts",
+        action="store_true",
+        help="replace every host with a stable pseudonym in all outputs",
+    )
+    v25.add_argument(
+        "--redact-key",
+        metavar="SECRET",
+        help="key for --redact-hosts so pseudonyms are stable across runs",
+    )
+    v25.add_argument(
+        "--redact-prefix",
+        default=redact_module.PREFIX,
+        metavar="TEXT",
+        help="prefix for --redact-hosts pseudonyms (default: host-)",
+    )
+    v25.add_argument(
+        "--redact-length",
+        type=int,
+        default=redact_module.LENGTH,
+        metavar="N",
+        help="hex characters in --redact-hosts pseudonyms (default 8)",
+    )
+    v25.add_argument(
+        "--completion",
+        metavar="SHELL",
+        help="print a shell completion script generated from this parser and exit",
+    )
     return parser
 
 
@@ -1124,6 +1267,15 @@ def run(
     args = parser.parse_args(argv_list)
     resolve_formats(args)
     quiet = args.quiet
+
+    if args.completion:
+        try:
+            script = completion_module.render(args.completion, parser)
+        except completion_module.CompletionError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        stdout.write(script)
+        return EXIT_OK
     progress = Progress(args.progress, stderr) if args.progress else NullProgress()
 
     # -- early exits -----------------------------------------------------
@@ -1176,6 +1328,8 @@ def run(
         return _handle_list_terms(args, stdout, stderr)
     if args.init_project:
         return _handle_init_project(args, stderr)
+    if args.init_scope:
+        return _handle_init_scope(args, stderr)
     if args.show_project:
         return _handle_show_project(args, stdout, stderr)
     if args.ledger_stale or args.ledger_refresh:
@@ -1364,6 +1518,43 @@ def run(
         for warning in loaded.warnings:
             print(f"warning: {warning}", file=stderr)
 
+    if args.scope_file:
+        try:
+            scope = scope_module.load_scope(args.scope_file)
+        except scope_module.ScopeError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        kept, scope_summary = scope_module.apply_scope(loaded.requests, scope)
+        message = scope_module.describe_drop(scope_summary, scope)
+        if scope_summary.get("dropped"):
+            # Never silent: a scope file that drops everything and a capture
+            # that was empty must not look the same in a pipeline log.
+            print(f"warning: {message}", file=stderr)
+        elif not quiet:
+            print(f"pathscope: {message}", file=stderr)
+        loaded.requests = kept
+        analysis_scope = scope
+    else:
+        analysis_scope = None
+
+    if args.sample:
+        try:
+            sampled = sampling_module.sample(
+                loaded.requests,
+                args.sample,
+                seed=args.sample_seed,
+                by=args.sample_by,
+            )
+        except sampling_module.SamplingError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        loaded.requests = sampled.requests
+        sample_result = sampled
+        if not quiet:
+            print(f"pathscope: {sampled.describe()}", file=stderr)
+    else:
+        sample_result = None
+
     if not loaded.requests:
         print("error: no usable input found.", file=stderr)
         print(
@@ -1371,6 +1562,18 @@ def run(
             "or pipe URLs/HAR on stdin.",
             file=stderr,
         )
+        if analysis_scope is not None:
+            print(
+                "       Every request was out of scope for "
+                f"{args.scope_file}; check the in_scope patterns.",
+                file=stderr,
+            )
+        elif sample_result is not None and sample_result.population:
+            print(
+                "       --sample selected 0 of "
+                f"{sample_result.population} request(s).",
+                file=stderr,
+            )
         print("       Try: python3 path_detector.py --help", file=stderr)
         return EXIT_USAGE
 
@@ -1440,6 +1643,26 @@ def run(
         )
         if should_scrub:
             report_data = scrub_module.scrub_report(report_data)
+        # Redaction is the last transformation before rendering: every format
+        # and every post-run artefact then sees pseudonyms only. It runs after
+        # status marking because fingerprints (which embed the host) must stay
+        # untouched for baselines and ledger rows to keep working.
+        host_map = None
+        if args.redact_hosts:
+            try:
+                host_map = redact_module.build_map(
+                    args.redact_key,
+                    prefix=args.redact_prefix,
+                    length=args.redact_length,
+                )
+            except redact_module.RedactionError as exc:
+                print(f"error: {exc}", file=stderr)
+                return EXIT_USAGE
+            report_data = redact_module.redact_report(report_data, host_map)
+            loaded.requests = redact_module.redact_requests(loaded.requests, host_map)
+            # Redaction changes what every output means, so it is announced even
+            # with --quiet: a reader must know hosts are pseudonyms.
+            print(f"pathscope: {redact_module.describe(host_map)}", file=stderr)
         if args.github_annotations:
             rendered = ci_module.render_github_annotations(report_data)
         elif args.summary_only:
@@ -1491,6 +1714,52 @@ def run(
             ),
             file=stdout,
         )
+    families = None
+    if args.cluster:
+        families = families_module.cluster(report_data.findings)
+        print("", file=stdout)
+        print(
+            families_module.render_clusters(families, len(report_data.findings)),
+            file=stdout,
+        )
+    if args.queue:
+        try:
+            if families is None:
+                families = families_module.cluster(report_data.findings)
+            items = queue_module.build_queue(
+                report_data.findings,
+                limit=args.queue_limit,
+                include_known=args.queue_all,
+                families=families,
+            )
+        except queue_module.QueueError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        settled = sum(
+            1 for f in report_data.findings if f.status in queue_module.SETTLED
+        )
+        print("", file=stdout)
+        print(
+            queue_module.render_queue(
+                items, settled=settled, total=len(report_data.findings)
+            ),
+            file=stdout,
+        )
+    if args.openapi:
+        try:
+            spec = openapi_module.load_spec(args.openapi)
+        except openapi_module.SpecError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        spec_report = openapi_module.compare(report_data, spec)
+        print("", file=stdout)
+        if args.openapi_json:
+            print(
+                json.dumps(spec_report.as_dict(), indent=2, ensure_ascii=False),
+                file=stdout,
+            )
+        else:
+            print(openapi_module.render_spec_report(spec_report), file=stdout)
 
     if args.save_report:
         try:
@@ -1519,6 +1788,56 @@ def run(
             return EXIT_USAGE
         if not quiet:
             print(f"pathscope: wrote remediation playbook to {args.playbook}", file=stderr)
+
+    if args.export_ticket:
+        try:
+            tickets = tickets_module.build_tickets(
+                report_data,
+                per_candidate=args.ticket_per_candidate,
+                limit=args.ticket_limit,
+            )
+            written = tickets_module.write_tickets(args.export_ticket, tickets)
+            index_path = os.path.join(args.export_ticket, "INDEX.md")
+            with open(index_path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(
+                    tickets_module.render_index(tickets, args.export_ticket)
+                )
+        except tickets_module.TicketError as exc:
+            print(f"error: cannot export tickets: {exc}", file=stderr)
+            return EXIT_USAGE
+        except OSError as exc:
+            print(f"error: cannot export tickets: {exc.strerror or exc}", file=stderr)
+            return EXIT_USAGE
+        if not quiet:
+            print(
+                f"pathscope: wrote {len(written)} work item(s) to "
+                f"{args.export_ticket} (values never included)",
+                file=stderr,
+            )
+
+    if args.pr_comment:
+        if args.pr_rows < 0:
+            print("error: --pr-rows must be 0 or a positive number", file=stderr)
+            return EXIT_USAGE
+        comment = prcomment_module.render_comment(
+            report_data,
+            exit_code=EXIT_OK,
+            rows=args.pr_rows,
+            run_id=args.run_id or "",
+        )
+        try:
+            with open(args.pr_comment, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(comment.body)
+        except OSError as exc:
+            print(f"error: cannot write PR comment: {exc.strerror or exc}", file=stderr)
+            return EXIT_USAGE
+        if not quiet:
+            note = f", {comment.omitted} row(s) left out" if comment.omitted else ""
+            print(
+                f"pathscope: wrote {comment.size} char(s) to {args.pr_comment}"
+                f"{note}",
+                file=stderr,
+            )
 
     if args.bundle:
         try:
@@ -1679,6 +1998,25 @@ def run(
 
     if ledger_store is not None:
         ledger_store.close()
+
+    # -- shadow policies: reported, never enforced ------------------------
+    if args.policy_shadow:
+        shadows = []
+        for path in args.policy_shadow:
+            try:
+                candidate = load_policy(path)
+            except PolicyError as exc:
+                print(f"error: {exc}", file=stderr)
+                return EXIT_USAGE
+            # A shadow policy is reported only: it cannot change the exit code.
+            shadows.append(shadow_module.evaluate_shadow(report_data, candidate, label=path))
+        actual = (
+            shadow_module.evaluate_shadow(report_data, policy, label="active")
+            if policy is not None
+            else None
+        )
+        print("", file=stdout)
+        print(shadow_module.render_shadow(report_data, shadows, actual=actual), file=stdout)
 
     # -- gates: --policy first (more specific), then --fail-on-findings --
     if policy is not None:
@@ -2078,6 +2416,26 @@ def _handle_list_terms(args, stdout, stderr) -> int:
             if len(pack.terms) > 12:
                 print(f"    ... {len(pack.terms) - 12} more", file=stdout)
     return EXIT_USAGE if failed else EXIT_OK
+
+
+def _handle_init_scope(args, stderr) -> int:
+    """``--init-scope FILE``: write a starter scope file."""
+    path = args.init_scope
+    if os.path.exists(path):
+        print(f"error: refusing to overwrite existing file '{path}'", file=stderr)
+        return EXIT_USAGE
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(scope_module.starter_scope())
+    except OSError as exc:
+        print(f"error: cannot write '{path}': {exc.strerror or exc}", file=stderr)
+        return EXIT_USAGE
+    print(f"wrote starter scope file to {path}", file=stderr)
+    print(
+        "note: a scope file records intent, it does not grant authorisation.",
+        file=stderr,
+    )
+    return EXIT_OK
 
 
 def _handle_init_project(args, stderr) -> int:

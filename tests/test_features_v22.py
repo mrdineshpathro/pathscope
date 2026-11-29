@@ -1323,7 +1323,7 @@ class TestConfigPlumbing(unittest.TestCase):
             "pathlib", "textwrap", "copy", "datetime", "__future__",
             # 2.3 additions
             "math", "sqlite3", "zipfile", "curses", "platform", "shutil",
-            "tempfile", "calendar",
+            "tempfile", "calendar", "shlex", "hmac", "secrets",
         }
         for name in (
             "rules", "naming", "valueshape", "policy", "ci", "watch",
