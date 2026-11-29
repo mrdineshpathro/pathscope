@@ -7,6 +7,7 @@ objects, analyses their parameters as strings, and returns
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
@@ -30,6 +31,7 @@ class AnalysisOptions:
     extra_terms: Tuple[str, ...] = ()
     ignore_params: Tuple[str, ...] = ()
     show_values: bool = False
+    weak_names: bool = True
 
 
 @dataclass
@@ -51,6 +53,10 @@ class Finding:
     resource: str
     value: Optional[str] = None
     index: int = 0
+    fingerprint: str = ""
+    #: One of ``new``, ``known`` (baseline/suppression), ``resolved`` (diff only).
+    status: str = "new"
+    note: str = ""
 
     def as_dict(self) -> Dict[str, object]:
         return {
@@ -69,6 +75,9 @@ class Finding:
             "reasons": list(self.reasons),
             "resource": self.resource,
             "value": self.value,
+            "fingerprint": self.fingerprint,
+            "status": self.status,
+            "note": self.note,
         }
 
 
@@ -84,10 +93,25 @@ class Report:
     skipped: int = 0
     min_score: int = DEFAULT_MIN_SCORE
     show_values: bool = False
+    #: "diff" when a baseline or suppression file was applied.
+    mode: str = "scan"
+    known_count: int = 0
+    baseline_source: str = ""
+    #: Findings that were reported by the baseline but are no longer present.
+    resolved: List[Dict[str, object]] = field(default_factory=list)
 
     @property
     def candidate_count(self) -> int:
+        """Candidates shown in this run (i.e. after baseline filtering)."""
         return len(self.findings)
+
+    @property
+    def new_count(self) -> int:
+        return sum(1 for finding in self.findings if finding.status == "new")
+
+    @property
+    def known_findings(self) -> List[Finding]:
+        return [finding for finding in self.findings if finding.status == "known"]
 
     @property
     def confidence_counts(self) -> Dict[str, int]:
@@ -168,6 +192,7 @@ def analyze_requests(
                     extra_terms=options.extra_terms,
                     ignore=options.ignore_params,
                     min_score=options.min_score,
+                    weak_names=options.weak_names,
                 )
                 if analysis.evidence and (best is None or analysis.score > best.score):
                     best = analysis
@@ -177,8 +202,16 @@ def analyze_requests(
 
             first = occurrences[0]
             location = first.location or LOCATION_QUERY
+            fp = fingerprint(
+                request.url.display_host,
+                location,
+                first.name,
+                best.primary_rule,
+                resource,
+            )
             findings.append(
                 Finding(
+                    fingerprint=fp,
                     host=request.url.display_host,
                     source_type=request.source_type,
                     source_label=request.source_label,
@@ -213,12 +246,102 @@ def analyze_requests(
     return report
 
 
+# ---------------------------------------------------------------------------
+# Stable fingerprints, baselines and suppression
+# ---------------------------------------------------------------------------
+def fingerprint(
+    host: str, location: str, parameter: str, rule: str, resource: str = ""
+) -> str:
+    """Deterministic 16-hex fingerprint for one finding identity.
+
+    Identity = host + parameter location + canonical parameter name + primary
+    rule + resource path. Values, scores and source labels are excluded so a
+    baseline stays valid when the same parameter reappears with new data or the
+    capture is taken from a different file.
+    """
+    material = "\x1f".join(
+        (
+            host.lower(),
+            location,
+            canonical_name(parameter),
+            rule,
+            resource,
+        )
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def _finding_identity(finding: Finding) -> Tuple[str, str, str, str, str]:
+    return (
+        finding.host,
+        finding.location,
+        canonical_name(finding.parameter),
+        finding.rule,
+        finding.resource,
+    )
+
+
+@dataclass
+class Baseline:
+    """A previous run's findings, plus review notes."""
+
+    source: str = ""
+    fingerprints: Dict[str, str] = field(default_factory=dict)  # fp -> note
+    entries: List[Dict[str, object]] = field(default_factory=list)
+
+    @classmethod
+    def from_payload(cls, payload: object, source: str = "") -> "Baseline":
+        baseline = cls(source=source)
+        if not isinstance(payload, dict):
+            raise ValueError("baseline must be a JSON object")
+        raw = payload.get("findings", payload.get("suppressions", []))
+        if not isinstance(raw, list):
+            raise ValueError("baseline 'findings' must be an array")
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            fp = entry.get("fingerprint")
+            if not isinstance(fp, str) or not fp:
+                continue
+            note = entry.get("note")
+            baseline.fingerprints[fp] = note if isinstance(note, str) else ""
+            baseline.entries.append(entry)
+        return baseline
+
+
+def apply_baseline(report: Report, baseline: Baseline, show_known: bool = False) -> Report:
+    """Mark findings present in ``baseline`` as known and (optionally) hide them."""
+    report.mode = "diff"
+    report.baseline_source = baseline.source
+    for finding in report.findings:
+        fp = finding.fingerprint
+        if fp in baseline.fingerprints:
+            finding.status = "known"
+            finding.note = baseline.fingerprints.get(fp, "") or ""
+            report.known_count += 1
+    seen = {finding.fingerprint for finding in report.findings}
+    for entry in baseline.entries:
+        fp = entry.get("fingerprint")
+        if fp not in seen:
+            report.resolved.append(dict(entry))
+    if not show_known:
+        report.findings = [f for f in report.findings if f.status == "new"]
+    return report
+
+
 def summarize(report: Report) -> str:
     """One-line summary used by renderers and the CLI stderr trailer."""
     counts = report.confidence_counts
-    return (
+    text = (
         f"{report.requests_analyzed} request(s), {report.parameters_analyzed} "
         f"parameter(s), {report.candidate_count} candidate(s) "
         f"(high {counts.get('high', 0)}, medium {counts.get('medium', 0)}, "
         f"low {counts.get('low', 0)}), {report.skipped} input line(s) skipped"
     )
+    if report.mode == "diff":
+        text += (
+            f"; diff vs {report.baseline_source or 'baseline'}: "
+            f"{report.new_count} new, {report.known_count} known, "
+            f"{len(report.resolved)} resolved"
+        )
+    return text

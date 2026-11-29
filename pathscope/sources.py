@@ -524,24 +524,80 @@ def load_stdin_har(text: str) -> LoadResult:
 INPUT_FORMAT_AUTO = "auto"
 INPUT_FORMAT_URLS = "urls"
 INPUT_FORMAT_HAR = "har"
-INPUT_FORMATS = (INPUT_FORMAT_AUTO, INPUT_FORMAT_URLS, INPUT_FORMAT_HAR)
+#: Selectable formats. The extra ones live in :mod:`pathscope.extra_formats`.
+INPUT_FORMATS = (
+    INPUT_FORMAT_AUTO,
+    INPUT_FORMAT_URLS,
+    INPUT_FORMAT_HAR,
+    "burp",
+    "openapi",
+    "raw",
+    "httpx",
+    "ffuf",
+    "nuclei",
+    "recon",
+)
 
 
 def detect_input_format(text: str, path: str = "") -> str:
-    """Return ``har`` or ``urls`` for a text blob and optional filename."""
-    return INPUT_FORMAT_HAR if looks_like_har(text, path) else INPUT_FORMAT_URLS
+    """Return a format id for a text blob and optional filename.
+
+    HAR wins first (an explicit ``log.entries`` shape), then the extra formats
+    (Burp XML, OpenAPI, raw HTTP, recon output), then a plain URL list.
+    """
+    if looks_like_har(text, path):
+        return INPUT_FORMAT_HAR
+
+    # A plain URL list stays a URL list even though every line contains a URL.
+    meaningful = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if meaningful:
+        clean = sum(
+            1
+            for line in meaningful
+            if line.lower().startswith(("http://", "https://")) and not line.strip()[4:].count(" ")
+        )
+        looks_like_tool_output = sum(1 for line in meaningful if "[" in line or line.startswith("{"))
+        # Predominantly bare URLs with no tool-output decoration: a URL list.
+        if clean and looks_like_tool_output == 0 and clean >= len(meaningful) - 1:
+            return INPUT_FORMAT_URLS
+
+    from .extra_formats import detect_extra_format  # local import avoids a cycle
+
+    extra = detect_extra_format(text, path)
+    if extra:
+        return extra
+    return INPUT_FORMAT_URLS
+
+
+def _load_extra(path_or_text: str, fmt: str, *, is_path: bool) -> "LoadResult":
+    from .extra_formats import load_extra_file, load_extra_text  # local import
+
+    if is_path:
+        return load_extra_file(path_or_text, fmt)
+    label = "stdin"
+    return load_extra_text(path_or_text, fmt, label)
 
 
 def load_file(path: str, input_format: str = INPUT_FORMAT_AUTO) -> LoadResult:
-    """Load a file as URLs or HAR, honouring an explicit format when given."""
+    """Load a file in any supported format, honouring an explicit format."""
     if input_format == INPUT_FORMAT_HAR:
         return load_har_file(path)
     if input_format == INPUT_FORMAT_URLS:
         return load_url_file(path)
+    if input_format not in (INPUT_FORMAT_AUTO,):
+        return _load_extra(path, input_format, is_path=True)
+
     text = read_text(path)
-    if detect_input_format(text, path) == INPUT_FORMAT_HAR:
+    detected = detect_input_format(text, path)
+    if detected == INPUT_FORMAT_HAR:
         return load_har(text, os.path.basename(path) or path, source_label=path)
-    return load_url_lines(text.splitlines(), SOURCE_FILE, path)
+    if detected == INPUT_FORMAT_URLS:
+        return load_url_lines(text.splitlines(), SOURCE_FILE, path)
+    return _load_extra(path, detected, is_path=True)
 
 
 def load_stdin(text: str, input_format: str = INPUT_FORMAT_AUTO) -> LoadResult:
@@ -549,9 +605,15 @@ def load_stdin(text: str, input_format: str = INPUT_FORMAT_AUTO) -> LoadResult:
         return load_stdin_har(text)
     if input_format == INPUT_FORMAT_URLS:
         return load_stdin_urls(text)
-    if detect_input_format(text) == INPUT_FORMAT_HAR:
+    if input_format not in (INPUT_FORMAT_AUTO,):
+        return _load_extra(text, input_format, is_path=False)
+
+    detected = detect_input_format(text)
+    if detected == INPUT_FORMAT_HAR:
         return load_stdin_har(text)
-    return load_stdin_urls(text)
+    if detected == INPUT_FORMAT_URLS:
+        return load_stdin_urls(text)
+    return _load_extra(text, detected, is_path=False)
 
 
 def make_url_requests(urls: Sequence[str]) -> LoadResult:

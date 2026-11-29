@@ -15,6 +15,8 @@ stdin only.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 from typing import Optional, Sequence
 
@@ -25,15 +27,33 @@ from . import (
     SUPPORT_URL,
     __version__,
 )
+from .presets import (
+    PRESET_NAMES,
+    STARTER_CONFIGS,
+    describe_presets,
+    resolve_preset,
+)
 from .config import Config, ConfigError, describe_schema, load_config, merge_ignore
-from .detector import DEFAULT_MIN_SCORE, AnalysisOptions, analyze_requests, summarize
+from .detector import (
+    DEFAULT_MIN_SCORE,
+    AnalysisOptions,
+    Baseline,
+    analyze_requests,
+    apply_baseline,
+    summarize,
+)
+from .heuristics import analyze_parameter
 from .report import (
     FORMAT_JSON,
+    FORMAT_MARKDOWN,
+    FORMAT_HTML,
     FORMAT_TEXT,
     FORMATS,
     Palette,
     render,
     render_banner,
+    render_text,
+    render_explanation,
     supports_color,
 )
 from .sources import (
@@ -46,6 +66,7 @@ from .sources import (
     make_url_requests,
 )
 from .textutil import MAX_DECODE_PASSES
+from .writers import SUPPORTED_EXTENSIONS, write_report
 
 EXIT_OK = 0
 EXIT_FINDINGS = 1
@@ -84,7 +105,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  0 no candidates   1 candidates with --fail-on-findings\n"
             "  2 usage/input error   3 internal error   130 interrupted\n"
             "\n"
-            "configuration file (--config FILE, JSON, literal terms only):\n"
+            "presets (--preset):\n"
+            + "\n".join(describe_presets())
+            + "\n\nconfiguration file (--config FILE, JSON, literal terms only):\n"
             + "\n".join(describe_schema())
             + "\n\nlinks (displayed only, never opened):\n"
             f"  GitHub:    {GITHUB_URL}\n"
@@ -169,8 +192,74 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="suppress warnings and the stderr summary (stdout is unaffected)",
     )
+    output.add_argument(
+        "--save-report",
+        metavar="FILE",
+        help="also write a standalone Markdown (.md) or HTML (.html) report",
+    )
+    output.add_argument(
+        "--top",
+        type=int,
+        default=0,
+        metavar="N",
+        help="only show the N highest-scoring candidates in text output (0 = all)",
+    )
+    output.add_argument(
+        "--group-by",
+        choices=("none", "host", "rule", "confidence", "location"),
+        default="none",
+        help="group text output by a field (default: none)",
+    )
+    output.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="print only the summary line and a per-confidence table",
+    )
 
     tuning = parser.add_argument_group("detection and configuration")
+    tuning.add_argument(
+        "--preset",
+        choices=tuple(PRESET_NAMES) + ("strict", "high", "default", "loud", "broad"),
+        default=None,
+        help="reporting posture: minimal (>=50, no weak names), balanced (>=25), "
+        "noisy (>=10); aliases: strict/high, default, loud/broad",
+    )
+    tuning.add_argument(
+        "--baseline",
+        metavar="FILE",
+        help="previous PathScope JSON report; mark its findings as known",
+    )
+    tuning.add_argument(
+        "--show-known",
+        action="store_true",
+        help="with --baseline/--suppress, still list already-known candidates",
+    )
+    tuning.add_argument(
+        "--suppress",
+        metavar="FILE",
+        help="JSON list of reviewed fingerprints (with optional notes) to hide",
+    )
+    tuning.add_argument(
+        "--mark-reviewed",
+        metavar="FILE",
+        help="write reviewed fingerprints (with --baseline notes) to FILE",
+    )
+    tuning.add_argument(
+        "--explain",
+        metavar="PARAM",
+        help="print the scoring trace for one parameter name and exit",
+    )
+    tuning.add_argument(
+        "--explain-value",
+        metavar="VALUE",
+        default="",
+        help="value to score with --explain (treated as an inert string)",
+    )
+    tuning.add_argument(
+        "--init-config",
+        metavar="FILE",
+        help="write a starter configuration (requires --preset, default balanced) and exit",
+    )
     tuning.add_argument(
         "--ignore-param",
         action="append",
@@ -219,6 +308,174 @@ def resolve_formats(args: argparse.Namespace) -> None:
 
     if args.json:
         args.output_format = FORMAT_JSON
+
+
+def _handle_init_config(args: argparse.Namespace, stderr) -> int:
+    """--init-config: write a starter configuration and exit."""
+    preset = resolve_preset(args.preset) if args.preset else resolve_preset("balanced")
+    if preset is None:  # pragma: no cover - argparse restricts choices
+        print("error: unknown preset", file=stderr)
+        return EXIT_USAGE
+    path = args.init_config
+    if os.path.exists(path):
+        print(f"error: refusing to overwrite existing file '{path}'", file=stderr)
+        return EXIT_USAGE
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(STARTER_CONFIGS[preset.name])
+    except OSError as exc:
+        print(f"error: cannot write '{path}': {exc.strerror or exc}", file=stderr)
+        return EXIT_USAGE
+    print(f"wrote starter configuration for preset '{preset.name}' to {path}", file=stderr)
+    return EXIT_OK
+
+
+def _load_baseline(path: str, stderr):
+    """Load a baseline or suppression file. Returns (Baseline|None, code)."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            payload = json.load(handle)
+    except OSError as exc:
+        print(f"error: cannot read '{path}': {exc.strerror or exc}", file=stderr)
+        return None, EXIT_USAGE
+    except json.JSONDecodeError as exc:
+        print(f"error: '{path}' is not valid JSON: {exc.msg}", file=stderr)
+        return None, EXIT_USAGE
+    try:
+        return Baseline.from_payload(payload, source=path), EXIT_OK
+    except ValueError as exc:
+        print(f"error: '{path}' is not a usable baseline/suppression file: {exc}", file=stderr)
+        return None, EXIT_USAGE
+
+
+def _read_mark_reviewed(path: str) -> dict:
+    """Existing reviewed ledger (fingerprint -> note). Empty when absent."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    entries = payload.get("suppressions") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return {}
+    ledger = {}
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("fingerprint"), str):
+            note = entry.get("note")
+            ledger[entry["fingerprint"]] = note if isinstance(note, str) else ""
+    return ledger
+
+
+def _write_reviewed(path: str, ledger: dict, stderr) -> int:
+    payload = {
+        "tool": PROGRAM,
+        "version": __version__,
+        "note": (
+            "Reviewed PathScope fingerprints. Use with --suppress FILE to hide "
+            "them from future runs."
+        ),
+        "suppressions": [
+            {"fingerprint": fp, "note": note}
+            for fp, note in sorted(ledger.items())
+        ],
+    }
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+    except OSError as exc:
+        print(f"error: cannot write '{path}': {exc.strerror or exc}", file=stderr)
+        return EXIT_USAGE
+    print(f"reviewed {len(ledger)} fingerprint(s) written to {path}", file=stderr)
+    return EXIT_OK
+
+
+def _apply_preset_and_config(args: argparse.Namespace):
+    """Resolve preset -> config file -> CLI overrides. Returns (Config, error)."""
+    config = Config()
+    preset = resolve_preset(args.preset)
+    if preset is not None:
+        config = preset.apply(config)
+
+    file_config = Config()
+    if args.config:
+        try:
+            file_config = load_config(args.config)
+        except ConfigError as exc:
+            return None, str(exc)
+        # A preset chosen on the command line is a base; file values win,
+        # except for CLI flags which are applied further down.
+        if preset is not None:
+            config = preset.apply(config)
+        config = _merge_config(config, file_config)
+
+    # CLI flags always win.
+    if args.min_score is not None:
+        config.min_score = args.min_score
+        config.explicit = frozenset(set(config.explicit) | {"min_score"})
+    if args.max_decode_passes is not None:
+        config.max_decode_passes = args.max_decode_passes
+        config.explicit = frozenset(set(config.explicit) | {"max_decode_passes"})
+    return config, None
+
+
+def _merge_config(base: Config, overlay: Config) -> Config:
+    """Overlay a file config on a preset base (file values win)."""
+    terms = list(dict.fromkeys(list(base.name_terms) + list(overlay.name_terms)))
+    ignored = list(dict.fromkeys(list(base.ignore_params) + list(overlay.ignore_params)))
+    return Config(
+        name_terms=terms,
+        ignore_params=ignored,
+        min_score=overlay.min_score if overlay.is_explicit("min_score") else base.min_score,
+        max_decode_passes=(
+            overlay.max_decode_passes
+            if overlay.is_explicit("max_decode_passes")
+            else base.max_decode_passes
+        ),
+        weak_names=(
+            overlay.weak_names if overlay.is_explicit("weak_names") else base.weak_names
+        ),
+        show_values=(
+            overlay.show_values if overlay.is_explicit("show_values") else base.show_values
+        ),
+        source=overlay.source or base.source,
+        extends=overlay.extends or base.extends,
+        explicit=frozenset(set(base.explicit) | set(overlay.explicit)),
+    )
+
+
+def _explain(argv: argparse.Namespace, config: Config, stdout, stderr) -> int:
+    """--explain: show the scoring trace for one parameter name."""
+    name = argv.explain
+    min_score = config.min_score
+    analysis = analyze_parameter(
+        name,
+        getattr(argv, "explain_value", "") or "",
+        max_decode_passes=config.max_decode_passes,
+        extra_terms=tuple(config.merged_terms()),
+        ignore=tuple(config.merged_ignore()),
+        min_score=0,
+        weak_names=config.weak_names,
+    )
+    colors = Palette(supports_color(stdout) and not argv.no_color)
+    print(
+        f"Preset/config: threshold {min_score}, max decode passes "
+        f"{config.max_decode_passes}, weak names {'on' if config.weak_names else 'off'}",
+        file=stdout,
+    )
+    print(render_explanation(analysis, colors, name=name), file=stdout)
+    if analysis.score >= min_score:
+        print(f"\nAt the current threshold ({min_score}) this parameter WOULD be reported.",
+              file=stdout)
+    else:
+        print(
+            f"\nAt the current threshold ({min_score}) this parameter would NOT be reported "
+            f"(score {analysis.score}).",
+            file=stdout,
+        )
+    if not getattr(argv, "explain_value", ""):
+        print("Tip: add --explain-value VALUE to see value rules score too.", file=stdout)
+    return EXIT_OK
 
 
 def _print_banner(stream, no_banner: bool, no_color: bool) -> None:
@@ -296,27 +553,46 @@ def run(
 
     args = parser.parse_args(argv_list)
     resolve_formats(args)
-
     quiet = args.quiet
-    config = Config()
-    if args.config:
-        try:
-            config = load_config(args.config)
-        except ConfigError as exc:
-            print(f"error: {exc}", file=stderr)
-            return EXIT_USAGE
 
-    min_score = args.min_score if args.min_score is not None else config.min_score
-    if not 0 <= min_score <= 100:
+    if args.init_config:
+        return _handle_init_config(args, stderr)
+
+    config, error = _apply_preset_and_config(args)
+    if error:
+        print(f"error: {error}", file=stderr)
+        return EXIT_USAGE
+
+    if not 0 <= config.min_score <= 100:
         parser.error("--min-score must be between 0 and 100")
-
-    max_passes = (
-        args.max_decode_passes
-        if args.max_decode_passes is not None
-        else config.max_decode_passes
-    )
-    if not 0 <= max_passes <= 5:
+    if not 0 <= config.max_decode_passes <= 5:
         parser.error("--max-decode-passes must be between 0 and 5")
+
+    if args.explain:
+        return _explain(args, config, stdout, stderr)
+
+    if args.top is not None and args.top < 0:
+        parser.error("--top must be 0 (all) or a positive number")
+
+    baseline = None
+    if args.baseline:
+        baseline, code = _load_baseline(args.baseline, stderr)
+        if baseline is None:
+            return code
+    if args.suppress:
+        suppression, code = _load_baseline(args.suppress, stderr)
+        if suppression is None:
+            return code
+        if baseline is None:
+            baseline = suppression
+        else:
+            merged = Baseline(
+                source=f"{args.baseline} + {args.suppress}",
+            )
+            merged.fingerprints = dict(baseline.fingerprints)
+            merged.fingerprints.update(suppression.fingerprints)
+            merged.entries = list(baseline.entries) + list(suppression.entries)
+            baseline = merged
 
     show_values = bool(args.show_values or config.show_values)
 
@@ -350,19 +626,31 @@ def run(
         return EXIT_USAGE
 
     options = AnalysisOptions(
-        min_score=min_score,
-        max_decode_passes=max_passes,
+        min_score=config.min_score,
+        max_decode_passes=config.max_decode_passes,
         extra_terms=tuple(config.merged_terms()),
         ignore_params=tuple(merge_ignore(args.ignore_param, config)),
         show_values=show_values,
+        weak_names=config.weak_names,
     )
 
     try:
-        report = analyze_requests(loaded.requests, options)
-        report.warnings = list(loaded.warnings)
-        report.skipped = loaded.skipped
+        report_data = analyze_requests(loaded.requests, options)
+        report_data.warnings = list(loaded.warnings)
+        report_data.skipped = loaded.skipped
+        if baseline is not None:
+            apply_baseline(report_data, baseline, show_known=args.show_known)
+        if args.top:
+            report_data.findings = report_data.findings[: args.top]
+            for index, finding in enumerate(report_data.findings, start=1):
+                finding.index = index
         colors = Palette(supports_color(stdout) and not args.no_color)
-        rendered = render(report, args.output_format, colors)
+        if args.summary_only:
+            rendered = render_summary_only(report_data, colors)
+        elif args.output_format == FORMAT_TEXT:
+            rendered = render_text(report_data, colors, group_by=args.group_by)
+        else:
+            rendered = render(report_data, args.output_format, colors)
     except Exception as exc:  # noqa: BLE001 - last-resort guard, never crash
         print(f"error: could not produce the report ({exc})", file=stderr)
         return EXIT_INTERNAL
@@ -372,17 +660,67 @@ def run(
         stdout.write("\n")
     stdout.flush()
 
+    if args.save_report:
+        try:
+            kind = write_report(args.save_report, report_data)
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot write report: {exc}", file=stderr)
+            return EXIT_USAGE
+        if not quiet:
+            print(
+                f"pathscope: wrote {kind} report to {args.save_report}", file=stderr
+            )
+
+    if args.mark_reviewed:
+        ledger = _read_mark_reviewed(args.mark_reviewed)
+        for finding in report_data.findings:
+            note = ""
+            if baseline is not None:
+                note = baseline.fingerprints.get(finding.fingerprint, "")
+            ledger[finding.fingerprint] = note
+        code = _write_reviewed(args.mark_reviewed, ledger, stderr)
+        if code != EXIT_OK:
+            return code
+
     if not quiet:
-        print(f"pathscope: {summarize(report)}", file=stderr)
-        if report.candidate_count and args.output_format == FORMAT_TEXT:
+        print(f"pathscope: {summarize(report_data)}", file=stderr)
+        if report_data.findings and args.output_format == FORMAT_TEXT and not args.summary_only:
             print(
                 "pathscope: candidates are for manual review, not confirmed vulnerabilities",
                 file=stderr,
             )
 
-    if args.fail_on_findings and report.candidate_count:
+    if args.fail_on_findings and report_data.new_count:
         return EXIT_FINDINGS
     return EXIT_OK
+
+
+def render_summary_only(report_data, colors: Palette) -> str:
+    """Compact ``--summary-only`` view: counts per confidence and per host."""
+    lines = [colors.paint("bold", "PathScope summary")]
+    lines.append(f"Requests analysed : {report_data.requests_analyzed}")
+    lines.append(f"Parameters      : {report_data.parameters_analyzed}")
+    lines.append(f"Candidates      : {report_data.candidate_count}")
+    for band in ("high", "medium", "low"):
+        lines.append(f"  {band:<6}        : {report_data.confidence_counts.get(band, 0)}")
+    if report_data.findings:
+        lines.append("")
+        by_host = {}
+        for finding in report_data.findings:
+            by_host[finding.host] = by_host.get(finding.host, 0) + 1
+        lines.append(colors.paint("bold", "Candidates per host"))
+        for host in sorted(by_host):
+            lines.append(f"  {host:<32} {by_host[host]}")
+        by_rule = {}
+        for finding in report_data.findings:
+            by_rule[finding.rule] = by_rule.get(finding.rule, 0) + 1
+        lines.append("")
+        lines.append(colors.paint("bold", "Candidates per rule"))
+        for rule in sorted(by_rule):
+            lines.append(f"  {rule:<32} {by_rule[rule]}")
+    lines.append("")
+    lines.append(colors.paint("grey", "Candidates for manual review only."))
+    return "\n".join(lines)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

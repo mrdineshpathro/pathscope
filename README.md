@@ -35,15 +35,17 @@ reviewing for path-traversal risk.**
 4. [Installation on Kali Linux](#installation-on-kali-linux)
 5. [Inputs](#inputs)
 6. [Quick start](#quick-start)
-7. [Reports: text, JSON, CSV, SARIF](#reports-text-json-csv-sarif)
-8. [Exit codes](#exit-codes)
-9. [Detection rules](#detection-rules)
-10. [Configuration file](#configuration-file)
-11. [Tests](#tests)
-12. [Project layout](#project-layout)
-13. [Limitations](#limitations)
-14. [FAQ](#faq)
-15. [Authorization and legal](#authorization-and-legal)
+7. [Presets](#presets)
+8. [Baselines, diff and suppression](#baselines-diff-and-suppression)
+9. [Reports: text, JSON, CSV, SARIF, Markdown, HTML](#reports)
+10. [Exit codes](#exit-codes)
+11. [Detection rules](#detection-rules)
+12. [Configuration file](#configuration-file)
+13. [Tests](#tests)
+14. [Project layout](#project-layout)
+15. [Limitations](#limitations)
+16. [FAQ](#faq)
+17. [Authorization and legal](#authorization-and-legal)
 
 ---
 
@@ -151,15 +153,21 @@ PathScope accepts three sources, which are merged and de-duplicated:
 | One or more URLs | `--url URL` (repeatable) | Quote URLs containing `&`. |
 | URL list | `-i urls.txt` / `-i urls2.txt` | One URL per line; blank lines and `#` comments ignored; malformed lines warn and are skipped. |
 | HAR 1.2 capture | `-i capture.har` or `--format har` | Parsed locally; requests are **never replayed**. |
+| Burp proxy XML | `-i burp-history.xml` or `--format burp` | Base64 and plain request blocks; form/JSON/multipart bodies parsed. |
+| OpenAPI / Swagger | `-i openapi.json` or `--format openapi` | Declared parameters become a name-only inventory (no values). |
+| Raw HTTP request | `-i request.txt` or `--format raw` | `GET /path?x=1 HTTP/1.1` + `Host`; several requests via `###` lines. |
+| Recon output | `-i httpx.txt`, `-i nuclei.jsonl`, `--format recon` | httpx/ffuf/katana/nuclei lines or JSONL, reduced to their URLs. |
 | stdin | `cat urls.txt \| pathscope`, `pathscope -i -` | Auto-detected when no other source is given. |
 
 ### Input format
 
-* `--format auto` (default) — HAR if the file ends in `.har`/`.har.json` or the
-  JSON starts with a `log.entries` object; otherwise a URL list.
-* `--format har` — force HAR.
-* `--format urls` — force a URL list.
-* `--input-format {auto,urls,har}` — same selectors under an unambiguous name.
+* `--format auto` (default) — detects, in order: HAR (`.har`/`.har.json` or a
+  `log.entries` object), Burp XML, OpenAPI JSON, raw HTTP request, recon
+  output, then a plain URL list.
+* `--format har|burp|openapi|raw|recon|urls` — force an input format.
+* `--input-format {auto,urls,har,burp,openapi,raw,httpx,ffuf,nuclei,recon}` —
+  the same selectors under an unambiguous name. Use `--input-format` together
+  with `--format json` when you want to force the input **and** choose output.
 
 `--format json|csv|sarif|text` selects the **output** format instead (see below).
 
@@ -208,7 +216,7 @@ Example terminal output (values hidden):
 
 ```console
 $ python3 path_detector.py --url 'https://example.test/view?file=report.pdf'
-PathScope 2.0.0 - passive path-parameter triage
+PathScope 2.1.0 - passive path-parameter triage
 ----------------------------------------------------------------
 GitHub: https://github.com/mrdineshpathro
 Instagram: https://www.instagram.com/mr_dineshpatro
@@ -225,8 +233,8 @@ Analyzed 1 request(s) and 1 parameter(s); 1 candidate(s) at score >= 25.
    Request     GET https://example.test/view
    Location    query
    Rule        name-exact
-   Value       <hidden> (use --show-values to display)
-   Why         rule(s) and evidence:
+   Value       <hidden> (use --show-values)
+   Why           rules and evidence:
      - parameter name contains path-related term 'file' (+35)
      - value ends with a file-like extension '.pdf' (+8)
 
@@ -235,7 +243,58 @@ Reminder: these are candidates for manual review, not confirmed vulnerabilities.
 
 ---
 
-## Reports: text, JSON, CSV, SARIF
+## Presets
+
+Three reporting postures, chosen with `--preset`. They change thresholds only —
+never what counts as a finding.
+
+| Preset | Score threshold | Weak-name evidence | Use it when |
+|---|---|---|---|
+| `minimal` (aliases `strict`, `high`) | 50 | off | you want a very short list |
+| `balanced` (alias `default`) | 25 | on | normal triage (default) |
+| `noisy` (aliases `loud`, `broad`) | 10 | on | first pass over a large capture |
+
+Precedence: **CLI flags > configuration file > preset**.
+
+```bash
+python3 path_detector.py -i capture.har --preset minimal
+
+# Write a validated starter config for the preset you use most
+python3 path_detector.py --init-config pathscope.json --preset minimal
+python3 path_detector.py -i capture.har --config pathscope.json
+```
+
+`--init-config` refuses to overwrite an existing file, so it is safe to re-run.
+
+## Baselines, diff and suppression
+
+Every finding carries a stable 16-hex **fingerprint** derived from
+`host + location + parameter name + primary rule + path`. Values, scores and the
+source file name are excluded, so a baseline survives new captures and new data.
+
+```bash
+# 1. Save a JSON baseline (any run can produce one)
+python3 path_detector.py -i capture.har --json > baseline.json
+
+# 2. Later: report only new candidates, and fail CI only on those
+python3 path_detector.py -i capture-new.har --baseline baseline.json \
+        --save-report triage.md --fail-on-findings
+```
+
+* `--baseline FILE` — known findings are marked `known` and hidden; `resolved`
+  entries (in the baseline but no longer present) are listed in text/Markdown/HTML.
+* `--show-known` — keep known findings in the output, labelled `KNOWN`.
+* `--suppress FILE` — hide reviewed fingerprints; accepts a PathScope JSON
+  report or a `{"suppressions": [{"fingerprint": "...", "note": "..."}]}` file.
+* `--mark-reviewed FILE` — append the current run's fingerprints (with any
+  baseline note) to a reviewed ledger that `--suppress` can read later.
+* `--fail-on-findings` in diff mode counts **new** candidates only, so a stable
+  baseline gives a quiet CI gate.
+
+Fingerprints appear in text, JSON (`"fingerprint"`, `"status"`), CSV and SARIF
+(`partialFingerprints`), so any of them can be used as a baseline.
+
+## Reports
 
 Every format contains the same fields: `host`, `source_type`, `source`,
 `method`, `location` (`query`/`form`/`json`), `parameter`, `occurrences`,
@@ -247,7 +306,7 @@ Every format contains the same fields: `host`, `source_type`, `source`,
 ```json
 {
   "tool": "PathScope",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "disclaimer": "Candidates for manual review only. ...",
   "passive": true,
   "network_requests_made": 0,
@@ -259,7 +318,11 @@ Every format contains the same fields: `host`, `source_type`, `source`,
     "candidates": 1,
     "confidence": {"high": 0, "medium": 1, "low": 0},
     "skipped": 0,
-    "sources": ["urls.txt"]
+    "sources": ["urls.txt"],
+    "mode": "scan",
+    "new": 1,
+    "known": 0,
+    "resolved": 0
   },
   "warnings": [],
   "findings": [
@@ -281,7 +344,10 @@ Every format contains the same fields: `host`, `source_type`, `source`,
         "value ends with a file-like extension '.pdf' (+8)"
       ],
       "resource": "https://example.test/view",
-      "value": null
+      "value": null,
+      "fingerprint": "ec274fecea647284",
+      "status": "new",
+      "note": ""
     }
   ],
   "links": {
@@ -299,6 +365,18 @@ Fixed column order, one finding per row, `values` empty unless `--show-values`:
 ```
 index,host,source_type,source,method,location,parameter,rule,rules,confidence,score,reasons,resource,value
 1,example.test,file,urls.txt,GET,query,file,name-exact,name-exact;value-extension,medium,43,"parameter name contains path-related term 'file' (+35); value ends with a file-like extension '.pdf' (+8)",https://example.test/view,
+```
+
+### Markdown and HTML (`--format markdown|html`, `--save-report FILE`)
+
+Standalone reports for tickets and reviews: summary metadata, a candidate table
+with fingerprints and statuses, a "why each candidate was flagged" section, the
+resolved list in diff mode, and input warnings. HTML is fully escaped (a
+parameter named `<script>` cannot inject markup) and has no external assets.
+
+```bash
+python3 path_detector.py -i capture.har --save-report triage.md
+python3 path_detector.py -i capture.har --output-format html > triage.html
 ```
 
 ### SARIF 2.1.0 (`--format sarif`)
@@ -330,7 +408,7 @@ stderr summary; JSON/CSV/SARIF on stdout stay valid.
 | Code | Meaning |
 |---|---|
 | `0` | Analysis completed. No candidates (or candidates found without `--fail-on-findings`). |
-| `1` | Analysis completed **and** candidates were found, with `--fail-on-findings`. |
+| `1` | `--fail-on-findings` and at least one candidate was reported (in diff mode: at least one **new** candidate). |
 | `2` | Usage error, unreadable/malformed input file, invalid configuration, or no usable input. |
 | `3` | Internal error while producing a report (never a crash trace). |
 | `130` | Interrupted with `Ctrl-C`. |
@@ -431,7 +509,19 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
 | `--config FILE` | JSON configuration (see below). |
 | `--min-score N` | Reporting threshold, 0–100 (default 25). |
 | `--max-decode-passes N` | Percent-decoding passes per value, 0–5 (default 3). |
-| `--fail-on-findings` | Exit `1` when candidates exist. |
+| `--fail-on-findings` | Exit `1` when candidates exist (new ones only in diff mode). |
+| `--preset NAME` | Reporting posture: `minimal`, `balanced`, `noisy`. |
+| `--baseline FILE` | Diff against a previous JSON report. |
+| `--suppress FILE` | Hide reviewed fingerprints. |
+| `--mark-reviewed FILE` | Write reviewed fingerprints to a ledger. |
+| `--show-known` | Keep baseline/suppressed findings visible. |
+| `--explain PARAM` | Print the scoring trace for one parameter and exit. |
+| `--explain-value VALUE` | Value to score with `--explain` (inert string). |
+| `--init-config FILE` | Write a starter configuration and exit. |
+| `--save-report FILE` | Also write a `.md`/`.html` report. |
+| `--top N` | Show only the N best text candidates. |
+| `--group-by FIELD` | Group text output by `host`, `rule`, `confidence`, `location`. |
+| `--summary-only` | Compact counts-per-host/rule view. |
 | `-q, --quiet` | Suppress warnings and the stderr summary. |
 | `--no-color` | Disable colour on terminals. |
 | `--no-banner` | Suppress the startup banner. |
@@ -447,10 +537,12 @@ clear error and exit code `2`.
 
 ```json
 {
+  "extends": "balanced",
   "name_terms": ["download", "media_file", "cdn_blob"],
   "ignore_params": ["image", "avatar"],
   "min_score": 25,
   "max_decode_passes": 3,
+  "weak_names": true,
   "show_values": false
 }
 ```
@@ -461,7 +553,9 @@ clear error and exit code `2`.
 | `ignore_params` | array of strings | same rules |
 | `min_score` | integer | 0–100 |
 | `max_decode_passes` | integer | 0–5 |
+| `weak_names` | boolean | enables the weak `name-weak` rule (default `true`) |
 | `show_values` | boolean | defaults values to visible; `--show-values` also works |
+| `extends` | string | base preset (`minimal`/`balanced`/`noisy`) or another `.json` file, relative to this file |
 
 ```bash
 python3 path_detector.py --config pathscope.json -i urls.txt
@@ -470,6 +564,8 @@ python3 path_detector.py --config pathscope.json -i urls.txt
 Regular expressions are deliberately unsupported: they add a
 catastrophic-backtracking risk to a passive tool and make results harder to
 explain. Literal terms keep every finding traceable to a readable rule.
+`extends` may chain up to 4 files; cycles and missing bases are rejected with a
+clear error and exit code `2`. Lists merge (base first), scalars override.
 
 ---
 
@@ -483,7 +579,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/test_path_detector.py
 ```
 
-138 tests cover exactly the behaviours this tool promises:
+209 tests cover exactly the behaviours this tool promises:
 
 | Area | What is asserted |
 |---|---|
@@ -495,6 +591,11 @@ python3 tests/test_path_detector.py
 | Redaction | values hidden by default in every format, `--show-values` reveals them, credentials masked |
 | Formats | stable JSON/CSV/SARIF, SARIF `ruleIndex` consistency, CSV columns, deterministic ordering |
 | Safety | import allow-list, no socket use (patched to raise), values never passed to `open`, no root/shell calls |
+| Presets & config | thresholds, aliases, `extends` chains, cycles, depth limit, `--init-config` |
+| Baselines | fingerprint stability, known/new/resolved counts, notes, suppression ledgers, CI exit codes |
+| Extra inputs | Burp XML (base64 + plain + multipart), OpenAPI query/body inventory, raw HTTP with `###`, recon lines and JSONL |
+| Reports | Markdown/HTML content and escaping, `--save-report`, SARIF fingerprints |
+| UX | `--top`, `--group-by`, `--summary-only`, `--explain` |
 
 ---
 
@@ -510,7 +611,10 @@ pathscope/
 │   ├── sources.py              # URL, list, stdin and HAR 1.2 parsing
 │   ├── detector.py             # request → findings (no I/O)
 │   ├── report.py               # text, JSON, CSV, SARIF renderers, banner
-│   ├── config.py               # strict JSON configuration validation
+│   ├── config.py               # strict JSON configuration + extends
+│   ├── presets.py              # minimal / balanced / noisy postures
+│   ├── extra_formats.py        # Burp XML, OpenAPI, raw HTTP, recon exports
+│   ├── writers.py              # Markdown / HTML report files
 │   ├── cli.py                  # argument parsing, input merging, exit codes
 │   └── __main__.py             # enables `python3 -m pathscope`
 ├── tests/test_path_detector.py # unittest suite (offline)

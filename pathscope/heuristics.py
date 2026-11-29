@@ -201,7 +201,9 @@ def extension_of(text: str) -> str:
 # ---------------------------------------------------------------------------
 # Name analysis
 # ---------------------------------------------------------------------------
-def analyze_name(name: str, extra_terms: Iterable[str] = ()) -> List[Evidence]:
+def analyze_name(
+    name: str, extra_terms: Iterable[str] = (), weak_names: bool = True
+) -> List[Evidence]:
     """Return name-based evidence.
 
     Rules:
@@ -307,7 +309,7 @@ def analyze_name(name: str, extra_terms: Iterable[str] = ()) -> List[Evidence]:
             )
         ]
 
-    if len(tokens) > 1:
+    if len(tokens) > 1 and weak_names:
         return [
             Evidence(
                 "name-weak",
@@ -493,6 +495,7 @@ def analyze_parameter(
     extra_terms: Iterable[str] = (),
     ignore: Iterable[str] = (),
     min_score: int = 25,
+    weak_names: bool = True,
 ) -> Analysis:
     """Combine name and value evidence for one parameter.
 
@@ -503,7 +506,7 @@ def analyze_parameter(
     if canonical_name(name) in {canonical_name(item) for item in ignore}:
         return Analysis(name=name)
 
-    name_evidence = analyze_name(name, extra_terms)
+    name_evidence = analyze_name(name, extra_terms, weak_names=weak_names)
     value_evidence = analyze_value(value, max_decode_passes)
 
     generic = any(item.rule == "name-generic" for item in name_evidence)

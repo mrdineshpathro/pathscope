@@ -1133,7 +1133,8 @@ class TestSafety(unittest.TestCase):
         allowed_stdlib = {
             "__future__", "argparse", "csv", "dataclasses", "io", "json", "os",
             "re", "sys", "typing", "unicodedata", "urllib.parse", "collections",
-            "pathlib", "textwrap",
+            "pathlib", "textwrap", "xml", "xml.etree", "xml.etree.ElementTree",
+            "base64", "copy", "hashlib", "html",
         }
         for path in project_modules():
             tree = ast.parse(path.read_text(encoding="utf-8"))
