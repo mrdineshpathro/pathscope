@@ -1,11 +1,11 @@
 <div align="center">
 
-<img src="assets/logo.svg" alt="PathScope logo" width="160" height="160">
+<img src="assets/logo.svg" alt="PathScope logo" width="150" height="150">
 
 # PathScope
 
-**Passive URL-parameter triage for path-like parameters.**
-Point it at URLs you are allowed to review, and it tells you which query parameters *look* like they might be about files or paths — so you can decide what deserves a manual look.
+**Passive, offline triage of URL and request parameters that may be worth
+reviewing for path-traversal risk.**
 
 [![Python](https://img.shields.io/badge/python-3.7%2B-blue)](https://www.python.org/)
 [![Standard library](https://img.shields.io/badge/dependencies-none-brightgreen)](#requirements)
@@ -20,333 +20,268 @@ Point it at URLs you are allowed to review, and it tells you which query paramet
 
 ---
 
-> **PathScope results are candidates for manual review — never confirmed vulnerabilities.**
-> A flag means "the wording or existing value of this parameter looks path-related".
-> It does **not** mean a parameter is exploitable, reachable, or even used by the application.
+> **PathScope reports candidates for manual review. It does not find, prove, or
+> confirm vulnerabilities.** A finding means “this parameter’s name or existing
+> value looks path-like”. Whether it is used, validated, or remotely interesting
+> is a question for a human, in scope, with authorization.
 
 ---
 
-## Why this exists
+## Table of contents
 
-URL parameters such as `?file=`, `?page=`, `?template=` or `?download=` are the usual starting
-points when reviewing an application for path-handling issues. Most of the noise in that review
-comes from deciding *which* parameters are worth looking at first.
-
-PathScope does that first pass for you — **statically, offline, and without touching the target.**
-It reads URLs you already have, parses them locally, and produces a short, ranked list of
-parameters that mention paths/files in their names, or whose *existing* values already contain
-path-like patterns.
-
-It is deliberately boring: no payloads, no requests, no clever stuff.
-
----
-
-## Safety statement
-
-PathScope is **passive by design**. It:
-
-- ✅ only analyzes URLs **you explicitly provide** (`--url`, `-i/--input`, or stdin);
-- ✅ parses everything **locally** with `urllib.parse` and regular expressions;
-- ❌ makes **no HTTP/HTTPS requests**, and **no DNS lookups**;
-- ❌ does **not crawl**, scan, fingerprint, or enumerate anything;
-- ❌ does **not generate, inject, or send test values**;
-- ❌ does **not open, read, or resolve any file or resource named in a URL parameter**;
-- ❌ does **not require root** (or `sudo`, or any elevated capability);
-- ❌ has **no third-party dependencies**, so nothing is installed from PyPI.
-
-> **Authorization:** Only analyze URLs you are authorized to review (your own applications, an
-> engagement with signed scope, a lab, a CTF you are permitted to work on, or a bug-bounty
-> program that allows it). If you are not sure, ask the asset owner first. Analyzing a URL is
-> harmless, but acting on what you find may not be — check your scope before testing anything.
+1. [What it does](#what-it-does)
+2. [Safety model](#safety-model)
+3. [Requirements](#requirements)
+4. [Installation on Kali Linux](#installation-on-kali-linux)
+5. [Inputs](#inputs)
+6. [Quick start](#quick-start)
+7. [Reports: text, JSON, CSV, SARIF](#reports-text-json-csv-sarif)
+8. [Exit codes](#exit-codes)
+9. [Detection rules](#detection-rules)
+10. [Configuration file](#configuration-file)
+11. [Tests](#tests)
+12. [Project layout](#project-layout)
+13. [Limitations](#limitations)
+14. [FAQ](#faq)
+15. [Authorization and legal](#authorization-and-legal)
 
 ---
 
-## Features
+## What it does
 
-- **Three input modes** — a single URL, a file of URLs, or piped stdin. Sources can be combined.
-- **Robust local parsing** — repeated parameters (`?file=a&file=b`), URL-encoded names
-  (`?%66%69%6c%65=`) and values, blank values, keys without `=`, IPv6 hosts and custom ports.
-- **Transparent heuristics** — readable keyword tables and weighted rules in a single file, easy
-  to tune for your application or threat model.
-- **Values hidden by default** — output shows `file=<hidden>`, and any `user:pass@` in a URL is
-  masked as `<credentials>@`; use `--show-values` only when you want values on screen (or in logs).
-- **Plain-text output that works when piped** — ANSI colour is used only when stdout is a real
-  terminal. `NO_COLOR` and `--no-color` are honoured.
-- **JSON output** (`--json`) for pipelines, reports and dashboards.
-- **Graceful failure** — unreadable files, malformed URLs and malformed lines are reported, not
-  fatal; duplicates are de-duplicated; blank lines and `#` comments are skipped.
-- **Useful exit codes** and a complete `--help`.
-- **Tests included** — 97 unit and end-to-end tests, including checks that prove no network
-  modules are imported and no sockets are used.
+Given URLs or a HAR capture **you already have**, PathScope:
+
+* parses query strings, form bodies and JSON bodies **locally**;
+* scores every parameter against a small, documented rule set
+  (name vocabulary + value shape);
+* prints a ranked list of *candidates* with the rule that fired, a plain-language
+  reason, and a heuristic score.
+
+It does **not** send a request, resolve a host, crawl, fuzz, inject, replay a HAR,
+or read any file named in a parameter. Parameter values are strings and nothing
+else.
+
+Typical use: you have a proxy history or a list of URLs from an authorized
+review, and you want the five parameters worth reading first instead of two
+hundred.
+
+---
+
+## Safety model
+
+| Guarantee | How it is enforced |
+|---|---|
+| No network I/O | No `socket`, `ssl`, `http`, `urllib.request`, `requests` imports anywhere in `pathscope/`; a test asserts this with an allow-list. |
+| No DNS | Same as above: nothing in the package can resolve a name. |
+| No crawling or scanning | Inputs are read exactly once from args, files or stdin. |
+| No test payloads | Values are only read, never generated or modified. |
+| No filesystem access via values | Values never reach `open`, `os.open`, `pathlib`; a test patches `open` to fail if a value is ever used as a path. |
+| No root | Nothing calls `setuid`, `sudo`, or privileged APIs. |
+| No third-party packages | Standard library only. |
+
+Additional hardening:
+
+* **Values hidden by default.** Reports show `<hidden>` unless you pass
+  `--show-values`.
+* **No query strings or bodies in output.** The reported `resource` is
+  `scheme://host[:port]/path` only; `user:pass@` in URLs is masked.
+* **Terminal-safe output.** Every string from input is NFC-normalised and control
+  characters are removed before rendering, so a crafted value cannot inject ANSI
+  escapes or fake report lines.
+* **Deterministic output.** No timestamps, no machine names, stable sort order —
+  reports diff cleanly between runs.
+* **Bounded work.** Decoding is capped (default 3 passes, max 5), HAR entries and
+  JSON parameters are capped, and long values are truncated.
 
 ---
 
 ## Requirements
 
-| Requirement | Detail |
+| | |
 |---|---|
-| Python | 3.7 or newer (tested on 3.11; Kali ships 3.11+) |
+| Python | 3.7 or newer (developed and tested on Python 3.11, which Kali ships) |
 | Packages | **none** — standard library only |
 | Privileges | ordinary user; **root is not required** |
-| Network | not used |
-
-PathScope is developed and tested on Kali Linux and runs on any Linux, macOS or Windows system
-with Python 3.7+ (the test suite is executed on Python 3.11).
+| Network | **never used** |
 
 ---
 
-## Installation (Kali Linux)
+## Installation on Kali Linux
 
-Kali already ships Python 3.11, so there is nothing to install. Clone or copy the files and go:
+Kali ships Python 3.11; there is nothing to install.
 
 ```bash
-# 1. Get the files (git clone, or copy the folder over)
 git clone https://github.com/mrdineshpathro/pathscope.git
 cd pathscope
 
-# 2. Confirm Python
-python3 --version
-
-# 3. Make it executable (optional) and run it
+python3 --version                 # expect 3.11.x
 chmod +x path_detector.py
 ./path_detector.py --help
+
+# equivalent module form (no chmod needed)
+python3 -m pathscope --help
 ```
 
-Prefer a command on your `PATH`?
+Optional: put it on your `PATH` without root.
 
 ```bash
-# Option A: a symlink (no sudo needed if ~/.local/bin is on your PATH)
 mkdir -p ~/.local/bin
 ln -sf "$PWD/path_detector.py" ~/.local/bin/pathscope
-pathscope --url 'https://example.test/view?file=report.pdf'
-
-# Option B: an alias for the current shell
-echo "alias pathscope='python3 $PWD/path_detector.py'" >> ~/.zshrc
-source ~/.zshrc      # Kali's default shell is zsh; use ~/.bashrc for bash
+pathscope --version
 ```
 
-> Kali's default user is `kali`. Nothing here needs `sudo`; if a command fails, fix permissions
-> in your home directory rather than escalating.
+If `~/.local/bin` is not on `PATH`, add it to your shell config
+(`~/.zshrc` on Kali by default):
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && exec zsh
+```
+
+> Nothing in this project needs `sudo`. If a command fails, fix permissions in
+> your home directory rather than escalating.
+
+---
+
+## Inputs
+
+PathScope accepts three sources, which are merged and de-duplicated:
+
+| Source | Flag | Notes |
+|---|---|---|
+| One or more URLs | `--url URL` (repeatable) | Quote URLs containing `&`. |
+| URL list | `-i urls.txt` / `-i urls2.txt` | One URL per line; blank lines and `#` comments ignored; malformed lines warn and are skipped. |
+| HAR 1.2 capture | `-i capture.har` or `--format har` | Parsed locally; requests are **never replayed**. |
+| stdin | `cat urls.txt \| pathscope`, `pathscope -i -` | Auto-detected when no other source is given. |
+
+### Input format
+
+* `--format auto` (default) — HAR if the file ends in `.har`/`.har.json` or the
+  JSON starts with a `log.entries` object; otherwise a URL list.
+* `--format har` — force HAR.
+* `--format urls` — force a URL list.
+* `--input-format {auto,urls,har}` — same selectors under an unambiguous name.
+
+`--format json|csv|sarif|text` selects the **output** format instead (see below).
+
+### What is read from a HAR
+
+| HAR location | Parameters analysed |
+|---|---|
+| `request.url` query string and `request.queryString` | query parameters (repeated names kept) |
+| `request.postData.params` | multipart/form fields, using `value` or `fileName` |
+| `request.postData.text` + `mimeType` | `application/x-www-form-urlencoded` fields, or flattened JSON body (dotted paths, `[n]` for arrays) |
+
+Only the request side is read. Responses, cookies, headers and timings are
+ignored on purpose: they are noise for this question and may contain secrets.
 
 ---
 
 ## Quick start
 
+All examples work on Kali with the repository checked out.
+
 ```bash
-# Analyse one URL
+# 1. A single URL
 python3 path_detector.py --url 'https://example.test/view?file=report.pdf'
 
-# Analyse a file of URLs (one per line)
+# 2. A URL list (one per line)
 python3 path_detector.py -i urls.txt
 
-# Analyse URLs piped on stdin
+# 3. Piped stdin
 cat urls.txt | python3 path_detector.py
 
-# See the existing values too (hidden by default)
+# 4. A local HAR capture (auto-detected)
+python3 path_detector.py -i capture.har
+
+# 5. HAR with JSON output for a report pipeline
+python3 path_detector.py -i capture.har --format json > candidates.json
+
+# 6. Show existing values (they may contain secrets — be careful)
 python3 path_detector.py --url 'https://example.test/view?file=report.pdf' --show-values
 
-# Machine-readable output for a report pipeline
-python3 path_detector.py -i urls.txt --json > findings.json
-
-# Combine several URL files
-python3 path_detector.py -i day1.txt -i day2.txt
-
-# Lower the threshold to surface weaker signals
-python3 path_detector.py -i urls.txt --min-score 20
+# 7. Ignore noisy parameters, in CI
+python3 path_detector.py -i urls.txt --ignore-param image --ignore-param avatar \
+        --fail-on-findings
 ```
 
-> **Quote your URLs** when they contain `&`, otherwise your shell will split them into background
-> jobs. Single quotes are safest: `--url 'https://host/p?a=1&b=2'`.
-
-### Example session
+Example terminal output (values hidden):
 
 ```console
-$ python3 path_detector.py --url 'https://example.test/view?file=report.pdf&lang=en&page=2'
-PathScope 1.0.0 - passive URL-parameter triage
+$ python3 path_detector.py --url 'https://example.test/view?file=report.pdf'
+PathScope 2.0.0 - passive path-parameter triage
 ----------------------------------------------------------------
 GitHub: https://github.com/mrdineshpathro
 Instagram: https://www.instagram.com/mr_dineshpatro
 Support: https://buymeacoffee.com/mrdineshpathro
-Candidates for manual review only: this tool never proves a vulnerability.
-No network requests are made. Only analyze URLs you are authorized to review.
+Candidates for manual review only. No network requests are made; only analyze data you are authorized to review.
 
-Candidates for manual review
-================================================================
-Analyzed 1 URL(s) and 3 distinct parameter(s); 2 candidate(s) at score >= 30.
+PathScope candidates for manual review
+====================================================================================
+Analyzed 1 request(s) and 1 parameter(s); 1 candidate(s) at score >= 25.
 
-#1  file  [MEDIUM score 55/100]
+#1  file  [MEDIUM score 43/100]
    Host        example.test
-   URL         https://example.test/view?file=<hidden>&lang=<hidden>&page=<hidden>
-   Parameter   file
-   Value       <hidden>
-   Why flagged
-     - name contains path-related keyword 'file' (name score +35)
-     - value ends with a file-like extension '.pdf' (+20)
+   Source      url (--url)
+   Request     GET https://example.test/view
+   Location    query
+   Rule        name-exact
+   Value       <hidden> (use --show-values to display)
+   Why         rule(s) and evidence:
+     - parameter name contains path-related term 'file' (+35)
+     - value ends with a file-like extension '.pdf' (+8)
 
-#2  page  [LOW score 30/100]
-   Host        example.test
-   URL         https://example.test/view?file=<hidden>&lang=<hidden>&page=<hidden>
-   Parameter   page
-   Value       <hidden>
-   Why flagged
-     - name contains path-related keyword 'page' (name score +30)
-
-Reminder: candidates for manual review, not confirmed vulnerabilities. No requests were sent and no input was injected.
-Values are hidden by default (use --show-values to display them).
-
-Done: 1 URL(s), 2 candidate(s), 0 line(s) skipped.
+Reminder: these are candidates for manual review, not confirmed vulnerabilities. No requests were sent.
 ```
-
-*(At the default `--min-score 30` both entries are reported; raise it, e.g. `--min-score 50`,
-if you only want stronger signals such as `file` here.)*
 
 ---
 
-## Command-line reference
+## Reports: text, JSON, CSV, SARIF
 
-```
-python3 path_detector.py [-h] [--version] [--url URL] [-i FILE] [--json]
-                         [--show-values] [--no-color] [--no-banner]
-                         [--min-score N] [--strict] [--fail-on-none]
-```
+Every format contains the same fields: `host`, `source_type`, `source`,
+`method`, `location` (`query`/`form`/`json`), `parameter`, `occurrences`,
+`rule`, `rules`, `confidence`, `score`, `reasons`, `resource`, and — only with
+`--show-values` — `value`.
 
-### Input (sources are merged and de-duplicated)
-
-| Option | Description |
-|---|---|
-| `--url URL` | Analyze one URL. Repeat the flag to add more. Values starting with `-` are safe. |
-| `-i, --input FILE` | Read one URL per line from `FILE`; repeat the flag to read several files. Blank lines and lines starting with `#` are skipped. Use `-` to read stdin explicitly. |
-| *(stdin)* | Used automatically when neither `--url` nor `--input` is given, e.g. `cat urls.txt \| python3 path_detector.py`. |
-
-### Output
-
-| Option | Description |
-|---|---|
-| `--json` | Print a single JSON document on stdout. The banner and warnings go to stderr, so `> out.json` stays clean. |
-| `--show-values` | Reveal the existing parameter values. Off by default; URLs are shown with `=<hidden>` masking. |
-| `--no-color` | Disable ANSI colour even on a terminal. Colour is automatically off when piped, and `NO_COLOR` is respected. |
-| `--no-banner` | Suppress the startup banner (the banner is printed to **stderr**, not stdout). |
-
-### Heuristics and behaviour
-
-| Option | Description |
-|---|---|
-| `--min-score N` | Report parameters with a combined score of at least `N` (0–100, default **30**). |
-| `--strict` | Exit `1` if any input line was skipped (malformed URL etc.). |
-| `--fail-on-none` | Exit `3` when no candidates were flagged — handy in CI. |
-| `-h, --help` | Full help, including examples, exit codes and the project links. |
-| `--version` | Print `PathScope <version>` and exit. |
-
-### Exit codes
-
-| Code | Meaning |
-|---|---|
-| `0` | Analysis completed. Malformed input lines are reported as warnings but are not fatal. |
-| `1` | `--strict` was given and at least one input line was malformed/skipped. |
-| `2` | Usage error (bad flags), no usable URLs, or an unreadable input file. |
-| `3` | No candidates were flagged (only with `--fail-on-none`). |
-| `130` | Interrupted with `Ctrl-C`. |
-
----
-
-## How scoring works
-
-PathScope combines two independent signals, then clamps the result to **0–100**:
-
-```
-score = clamp(name_score + value_score + generic_bonus, 0, 100)
-```
-
-### 1. Name score — 0–50
-
-The parameter name is split into lowercase tokens (`fileName` → `file`,`name`;
-`user-file_path` → `user`,`file`,`path`), and each token is looked up in `NAME_KEYWORDS`
-in [`path_detector.py`](path_detector.py):
-
-| Weight | Example keywords |
-|---|---|
-| 30–35 | `file`, `filename`, `filepath`, `path`, `download`, `dir`, `folder`, `template`, `include`, `page`, `basedir` |
-| 20–29 | `view`, `layout`, `theme`, `src`, `url`, `uri`, `document`, `config`, `log`, `render`, `doc`, `pg` |
-| 10–19 | `dl`, `link`, `inc`, `data`, `mount`, `root`, `action` |
-
-- **Exact token** → full weight, plus `+5` when the name has multiple tokens
-  (e.g. `download_file`).
-- **Prefix/suffix of the joined name** → discounted weight, so `filedata` still scores but
-  `profile` (ends in `file`) does not.
-- **Weak shapes only** → `+10` for a multi-word name with no keyword, `+5` for a very long name.
-- **Generic names** (`image`, `target`, `ref`, `site`, `avatar`, …) score **0 alone** and can only
-  contribute through the rule below.
-
-### 2. Value score — 0–50
-
-Only values that are **already present** in the URL are inspected — PathScope never generates
-one. Each piece of evidence is counted once, even if the value is encoded and decoded forms
-overlap.
-
-| Weight | Evidence in the existing value |
-|---|---|
-| +25 | Parent-directory sequence `../` or `..\` |
-| +20 | URL-encoded `..` (`%2e%2e`), or a known file extension (`.pdf`, `.log`, `.tar.gz`, …) |
-| +15 | Encoded slash/backslash (`%2f`, `%5c`), null byte (`%00`), or `/etc` reference |
-| +12–15 | Two or more path separators |
-| +8–10 | One separator, Windows drive path (`C:\…`), `..` / `./` segment, double encoding |
-| +5 | Value starts with `/` (absolute-looking) |
-| −10 | Value is a full URL (`https://…`), which is usually a redirect target, not a path |
-
-### 3. Generic bonus — 0–10
-
-Names like `image`, `avatar` or `target` are only interesting when the existing value is
-path-like (e.g. `?image=/static/logo.png`). In that case `+10` is added; otherwise the
-parameter is ignored entirely. This keeps ordinary tracking parameters out of the report.
-
-### Interpretation bands
-
-| Score | Band | Suggested reading |
-|---|---|---|
-| 70–100 | `HIGH` | Strong textual match — review this parameter first. |
-| 50–69 | `MEDIUM` | Likely relevant; confirm it is actually used by the app. |
-| 30–49 | `LOW` | Weak signal; review only if time allows or scope demands it. |
-
-**None of these bands imply exploitability.** They rank reading order, nothing more.
-
-### Tuning
-
-All tables and weights live at the top of `path_detector.py` (`NAME_KEYWORDS`,
-`GENERIC_NAMES`, `FILE_EXTENSIONS`, and the weights inside `analyze_name` / `analyze_value`).
-Add your application's own vocabulary (`?shop=`, `?cms_module=`, `?f=`) or drop keywords
-that are noisy for you — it is a single editable file, and the tests still apply.
-
----
-
-## JSON output
+### JSON (`--format json`, `--json`)
 
 ```json
 {
   "tool": "PathScope",
-  "version": "1.0.0",
-  "disclaimer": "Candidates for manual review only. PathScope is passive: it makes no network requests, injects no values, and never confirms vulnerabilities.",
-  "min_score": 30,
+  "version": "2.0.0",
+  "disclaimer": "Candidates for manual review only. ...",
+  "passive": true,
+  "network_requests_made": 0,
+  "min_score": 25,
   "show_values": false,
   "summary": {
-    "urls_analyzed": 1,
+    "requests_analyzed": 1,
     "parameters_analyzed": 3,
     "candidates": 1,
-    "skipped_lines": 0
+    "confidence": {"high": 0, "medium": 1, "low": 0},
+    "skipped": 0,
+    "sources": ["urls.txt"]
   },
+  "warnings": [],
   "findings": [
     {
       "index": 1,
       "host": "example.test",
+      "source_type": "file",
+      "source": "urls.txt",
+      "method": "GET",
+      "location": "query",
       "parameter": "file",
-      "url": "https://example.test/view?file=<hidden>&lang=<hidden>",
-      "value": null,
       "occurrences": 1,
-      "score": 55,
-      "band": "MEDIUM",
+      "rule": "name-exact",
+      "rules": ["name-exact", "value-extension"],
+      "confidence": "medium",
+      "score": 43,
       "reasons": [
-        "name contains path-related keyword 'file' (name score +35)",
-        "value ends with a file-like extension '.pdf' (+20)"
-      ]
+        "parameter name contains path-related term 'file' (+35)",
+        "value ends with a file-like extension '.pdf' (+8)"
+      ],
+      "resource": "https://example.test/view",
+      "value": null
     }
   ],
   "links": {
@@ -357,50 +292,209 @@ that are noisy for you — it is a single editable file, and the tests still app
 }
 ```
 
-With `--show-values`, `value` contains the existing value and `url` is left unmasked.
+### CSV (`--format csv`)
+
+Fixed column order, one finding per row, `values` empty unless `--show-values`:
+
+```
+index,host,source_type,source,method,location,parameter,rule,rules,confidence,score,reasons,resource,value
+1,example.test,file,urls.txt,GET,query,file,name-exact,name-exact;value-extension,medium,43,"parameter name contains path-related term 'file' (+35); value ends with a file-like extension '.pdf' (+8)",https://example.test/view,
+```
+
+### SARIF 2.1.0 (`--format sarif`)
+
+Produces a valid SARIF log for GitHub code scanning or any SARIF viewer:
+one `run`, a deterministic rule catalogue, `ruleIndex` values that match the
+catalogue, `level` mapped from confidence (`warning`/`note`), and a `properties`
+bag with the score, reasons and location. Values are omitted unless
+`--show-values`.
+
+### Text (`--format text`, default)
+
+Human-readable blocks with the rule, evidence lines and a reminder that these
+are candidates. Colour (ANSI) is used **only** when stdout is an interactive
+terminal; pipes, files and CI logs get plain text. `--no-color` and the
+`NO_COLOR` environment variable both disable colour explicitly.
+
+### Warnings
+
+Recoverable input problems (malformed URL on line 7, unreadable HAR entry,
+truncated JSON body) are printed to **stderr** as `warning:` lines, counted in
+the summary, and never abort the run. `-q/--quiet` silences them and the
+stderr summary; JSON/CSV/SARIF on stdout stay valid.
+
+---
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Analysis completed. No candidates (or candidates found without `--fail-on-findings`). |
+| `1` | Analysis completed **and** candidates were found, with `--fail-on-findings`. |
+| `2` | Usage error, unreadable/malformed input file, invalid configuration, or no usable input. |
+| `3` | Internal error while producing a report (never a crash trace). |
+| `130` | Interrupted with `Ctrl-C`. |
+
+`--fail-on-findings` is designed for CI: `0` means “nothing to look at”, `1` means
+“somebody should read this report”. It never redefines `2`.
+
+---
+
+## Detection rules
+
+A parameter’s score is the sum of the weights of the rules that fired, clamped
+to `0–100`. Names and values are evaluated independently and then combined.
+All rules live in `pathscope/heuristics.py` and are safe to edit.
+
+### Name rules (`pathscope.heuristics.analyze_name`)
+
+| Rule | Weight | Fires when |
+|---|---|---|
+| `name-exact` | +35 (+5 multiword) | a token is a path term: `file`, `filepath`, `document`, `download`, `attachment`, `path`, `dir`, `folder`, `base_path`, `template`, `include`, `page`, `view`, `layout`, `config`, `log`, `script`, `resource`, `asset`, `storage`, `locale`, … |
+| `name-custom` | +30 | a token matches a term from `--config` `name_terms` |
+| `name-compound` | +35 | the whole name is a known compound without separators (`filepath`) |
+| `name-prefix` | +28 | the name starts with a path term (`filedata`) |
+| `name-suffix` | +23 | the name ends with a path term (`resolvepath`) |
+| `name-weak` | +5 | multiword name without a path term — never enough on its own |
+| `name-generic` | 0 | generic names (`image`, `img`, `target`, `ref`, `avatar`, …) only count *with* a path-like value |
+
+`utm_source`, `gclid`, `page_size`, `urlencoded`, `landscape`, `sort` and similar
+ordinary names do not produce findings.
+
+### Value rules (`pathscope.heuristics.analyze_value`)
+
+Values are decoded up to `--max-decode-passes` times (default **3**, hard max **5**)
+with malformed escapes left intact. Traversal is matched as a **path segment**,
+so `report..pdf` or `v1..2` never match.
+
+| Rule | Weight | Example value |
+|---|---|---|
+| `value-traversal` | +30 | `../../etc/passwd`, `..\..\win.ini`, bare `..` |
+| `value-encoded-traversal` | +15 | `%2e%2e%2f`, `..%2f`, `%252e%252e%252f` |
+| `value-encoded-slash` | +12 | `%2f`, `%5c` |
+| `value-double-encoded` | +10 | value needed ≥2 decoding passes |
+| `value-absolute` | +12 | `/var/www/html` (not `//cdn`) |
+| `value-windows-drive` | +15 | `C:\Windows\win.ini`, `D:/data` |
+| `value-unc` | +15 | `\\server\share\x` |
+| `value-multi-segment` | +6 | three or more separators |
+| `value-extension` | +8 | `.pdf`, `.php`, `.tar.gz` on a path-like value |
+| `value-path-list` | +5 | `a.css;b.css` |
+| `value-full-url` | −10 | `https://other.test/x` (usually a redirect target) |
+| `value-pairs-with-generic-name` | +10 | `image=/static/logo.png` |
+
+### Confidence bands (heuristic, not exploitability)
+
+| Score | Label |
+|---|---|
+| 70–100 | `high` |
+| 40–69 | `medium` |
+| 0–39 | `low` |
+
+The default threshold is **25** (`--min-score`). Recommended interpretation:
+read `high` and `medium` first, `low` only when you have time. A score is a
+reading priority, never a risk rating.
+
+### Tuning
+
+* Add project-specific vocabulary: `--config` `name_terms` (literal strings only).
+* Silence known-noisy names: `--ignore-param NAME` (repeatable) or `--config`
+  `ignore_params`.
+* Change the vocabulary permanently by editing `PATH_NAME_TERMS`,
+  `GENERIC_NAME_TERMS`, `FILE_EXTENSIONS` or the weights in `heuristics.py`;
+  the tests exercise these tables.
+
+---
+
+## Command-line reference
+
+```
+python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
+                         [--format {auto,urls,har,text,json,csv,sarif}]
+                         [--input-format {auto,urls,har}]
+                         [--output-format {text,json,csv,sarif}] [--json]
+                         [--show-values] [--no-color] [--no-banner] [-q]
+                         [--ignore-param NAME] [--config FILE]
+                         [--min-score N] [--max-decode-passes N]
+                         [--fail-on-findings]
+```
+
+| Option | Description |
+|---|---|
+| `--url URL` | URL to analyze; repeatable. |
+| `-i, --input FILE` | URL list or HAR file; repeatable; `-` reads stdin. |
+| `--format FMT` | Input selector (`har`, `urls`, `auto`) **or** output format (`text`, `json`, `csv`, `sarif`). |
+| `--input-format FMT` | Explicit input selector when `--format` is used for output. |
+| `--output-format FMT` | Report format (same as `--format json` etc.). |
+| `--json` | Shorthand for `--output-format json`. |
+| `--show-values` | Reveal parameter values (hidden by default). |
+| `--ignore-param NAME` | Ignore a parameter name; repeatable. |
+| `--config FILE` | JSON configuration (see below). |
+| `--min-score N` | Reporting threshold, 0–100 (default 25). |
+| `--max-decode-passes N` | Percent-decoding passes per value, 0–5 (default 3). |
+| `--fail-on-findings` | Exit `1` when candidates exist. |
+| `-q, --quiet` | Suppress warnings and the stderr summary. |
+| `--no-color` | Disable colour on terminals. |
+| `--no-banner` | Suppress the startup banner. |
+| `-h, --help` / `--version` | Help / version and exit. |
+
+---
+
+## Configuration file
+
+A small JSON file, validated strictly. Unknown keys, wrong types, values out of
+range, and anything that looks like a regular expression are rejected with a
+clear error and exit code `2`.
+
+```json
+{
+  "name_terms": ["download", "media_file", "cdn_blob"],
+  "ignore_params": ["image", "avatar"],
+  "min_score": 25,
+  "max_decode_passes": 3,
+  "show_values": false
+}
+```
+
+| Key | Type | Rules |
+|---|---|---|
+| `name_terms` | array of strings | 2–48 chars, letters/digits/`_`/`-` only, max 200 entries |
+| `ignore_params` | array of strings | same rules |
+| `min_score` | integer | 0–100 |
+| `max_decode_passes` | integer | 0–5 |
+| `show_values` | boolean | defaults values to visible; `--show-values` also works |
+
+```bash
+python3 path_detector.py --config pathscope.json -i urls.txt
+```
+
+Regular expressions are deliberately unsupported: they add a
+catastrophic-backtracking risk to a passive tool and make results harder to
+explain. Literal terms keep every finding traceable to a readable rule.
 
 ---
 
 ## Tests
 
-The suite uses only `unittest` (standard library) and runs fully offline:
+The suite uses only `unittest` and runs fully offline.
 
 ```bash
-# From the repository root
 python3 -m unittest discover -s tests -v
-
-# Or run the file directly
+# or directly
 python3 tests/test_path_detector.py
 ```
 
-What is covered:
+138 tests cover exactly the behaviours this tool promises:
 
-- tokenising names (`snake_case`, `kebab-case`, `camelCase`, `PascalCase`);
-- keyword, prefix/suffix and weak-name scoring; generic-name rules;
-- value scoring: extensions, traversal, encoded and double-encoded forms, Windows paths,
-  absolute paths, full-URL penalty, and the "count each evidence once" rule;
-- URL validation (schemes, ports, IPv6, whitespace, malformed input);
-- repeated and encoded parameters, merging, sorting, masking;
-- input handling: blank lines, comments, duplicates, BOM, unreadable files;
-- CLI end-to-end: banner links, `--help`, `--version`, `--json`, `--show-values`,
-  `--strict`, `--fail-on-none`, exit codes, no ANSI codes when piped;
-- **safety:** the module imports only an allow-list of standard-library modules, defines no
-  root-related calls, and performs no socket operations while analysing URLs.
-
----
-
-## Limitations (read these)
-
-- **It is a triage aid, not a scanner.** PathScope reads strings. It cannot tell whether a
-  parameter is used by the server, validated, ignored, or routed through a WAF.
-- **Names and values can lie.** A parameter called `file` may be a harmless enum; a parameter
-  called `x` may be the actual file handler. Treat the output as a reading order, not an answer.
-- **Only query parameters are analysed.** Path segments, JSON bodies, headers and cookies are
-  out of scope by design.
-- **Encodings beyond normal URL encoding** (e.g. UTF-16 percent-encoding, overlong UTF-8) are
-  not decoded, because decoding them would mean guessing at values.
-- **No persistence.** PathScope writes nothing to disk; redirect stdout if you need a report.
-- **Not a vulnerability verdict.** A human must verify anything before it is called a finding.
+| Area | What is asserted |
+|---|---|
+| Query parsing | repeated parameters, occurrence counters, encoded names/values, `+` in names, blank values, encoded `&`/`=`, IPv6 hosts |
+| Value heuristics | literal/encoded/partially-encoded/double-encoded traversal, bounded decoding, segment-only matching (`report..pdf` does not match), Windows/UNC/absolute paths, full-URL penalty, malformed `%` sequences |
+| Name heuristics | snake_case/kebab-case/camelCase, exact/compound/prefix/suffix/custom terms, generic names, ordinary names produce nothing |
+| HAR | query, form (`postData.params` and urlencoded `text`), JSON bodies with arrays, duplicate entries, malformed entries, missing `log`, invalid JSON, BOM, version warnings |
+| Malformed input | unreadable files, directories, binary data, oversized values, control characters |
+| Redaction | values hidden by default in every format, `--show-values` reveals them, credentials masked |
+| Formats | stable JSON/CSV/SARIF, SARIF `ruleIndex` consistency, CSV columns, deterministic ordering |
+| Safety | import allow-list, no socket use (patched to raise), values never passed to `open`, no root/shell calls |
 
 ---
 
@@ -408,50 +502,83 @@ What is covered:
 
 ```
 pathscope/
-├── path_detector.py            # the tool (standard library only)
-├── tests/
-│   └── test_path_detector.py   # unittest suite (offline)
-├── assets/
-│   └── logo.svg                # original repository icon (route + magnifier)
+├── path_detector.py            # executable entry point (thin wrapper)
+├── pathscope/
+│   ├── __init__.py             # name, version, branding constants
+│   ├── textutil.py             # decoding (bounded), sanitising, truncation
+│   ├── heuristics.py           # name/value rules and scoring
+│   ├── sources.py              # URL, list, stdin and HAR 1.2 parsing
+│   ├── detector.py             # request → findings (no I/O)
+│   ├── report.py               # text, JSON, CSV, SARIF renderers, banner
+│   ├── config.py               # strict JSON configuration validation
+│   ├── cli.py                  # argument parsing, input merging, exit codes
+│   └── __main__.py             # enables `python3 -m pathscope`
+├── tests/test_path_detector.py # unittest suite (offline)
+├── assets/logo.svg             # original PathScope mark (route + magnifier)
 ├── README.md
 └── LICENSE
 ```
+
+Data flow: `sources` (parse, warn) → `detector` (score, rank) → `report`
+(render). The detector has no I/O and is trivially testable.
+
+---
+
+## Limitations
+
+* **Heuristic only.** Names and values can be misleading; a parameter called
+  `file` may be an enum, and the real handler may be called `x`.
+* **Query, form and JSON bodies only.** Path segments, headers, cookies and
+  multipart file *content* are out of scope.
+* **No verification.** PathScope never checks whether the server uses, validates
+  or blocks the parameter. That requires an authorized, separate test.
+* **Encoding depth is bounded.** Three passes by default; deeper nesting is
+  reported only as `value-double-encoded`.
+* **No persistence.** Nothing is written to disk; redirect stdout if you need a
+  report file.
+* **Not a risk rating.** Scores order reading, not severity. Do not publish them
+  as vulnerability ratings.
 
 ---
 
 ## FAQ
 
-**Does PathScope send anything to the URLs?**
-No. There is no socket code in the tool. A test asserts that no network modules are imported and
-that analysis works with socket functions patched to raise.
+**Does it send anything?**
+No. The package contains no networking imports; a test asserts the import
+allow-list and another runs analysis with socket functions patched to raise.
 
 **Why are values hidden by default?**
-URLs in bug-bounty reports, tickets and shell history routinely contain tokens, session IDs and
-personal data. Masking by default makes it hard to leak them by accident; `--show-values`
-is an explicit decision.
+URLs and HAR captures routinely contain session tokens and personal data.
+Masking by default makes accidental disclosure in tickets or CI logs much harder.
+`--show-values` is a deliberate choice, and even then query strings of the URL
+itself are never printed — only the specific parameter you asked to see.
 
-**Can I use it in CI?**
-Yes: `python3 path_detector.py -i urls.txt --json --fail-on-none` exits `3` when nothing
-path-like is found, which you can map to a warning, and `--strict` exits `1` on malformed input.
+**How do I use it in CI?**
+`python3 path_detector.py -i capture.har --format sarif --fail-on-findings > pathscope.sarif`
+then upload the SARIF file. Exit `0` = nothing flagged, `1` = candidates found.
 
-**Does it need root on Kali?**
-No. Every code path runs as your normal user; nothing binds a port, changes interface state, or
-reads privileged files.
+**Can HAR replay send requests?**
+No. PathScope only reads `log.entries[].request.url`, `queryString` and
+`postData`. No `curl`, no `requests`, no sockets.
 
-**Will it find all path-like parameters?**
-No. It finds parameters whose names or existing values match the heuristics. Parameters that
-never carry a path-like value and have neutral names will not be flagged — that is by design,
-to keep the report readable.
+**Which Python versions work?**
+3.7+. The code avoids 3.8+ syntax; CI was run on 3.11 (Kali default).
+
+**Why not regex configuration?**
+ReDoS risk and explainability. Literal terms are validated and predictable.
 
 ---
 
-## Legal
+## Authorization and legal
 
-PathScope is provided for **authorized security review, education and defensive engineering**.
-Only analyze URLs you have permission to review, and always confirm scope in writing for
-third-party systems. The results are heuristic candidates for manual review, not a statement
-about the security of any system. See [LICENSE](LICENSE) (MIT) — the software is provided
-"as is", without warranty of any kind.
+PathScope is a **defensive triage aid** for authorized security review,
+education and engineering. Only analyze URLs, files and HAR captures you are
+authorized to review. If a system is not yours, confirm scope in writing before
+you analyze data from it — and remember that a finding here is a reason to look,
+not a license to test.
+
+Provided under the MIT License (see [LICENSE](LICENSE)), without warranty of any
+kind.
 
 ---
 
