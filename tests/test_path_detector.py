@@ -307,8 +307,20 @@ class TestValueHeuristics(unittest.TestCase):
         self.assertIn("value-extension", self.rules("report.tar.gz"))
 
     def test_plain_values_score_zero(self):
-        for value in ("", "hello", "en", "12345", "true", "50%", "%zz", "name"):
+        for value in ("", "hello", "en", "50%", "%zz", "name"):
             self.assertEqual(self.score(value), 0, value)
+
+    def test_scalar_values_are_demoted(self):
+        # Numbers and booleans carry no path evidence; the demotion rule is
+        # explicit (and visible in --explain) rather than a silent filter.
+        for value in ("12345", "true", "false", "3.14"):
+            rules = self.rules(value)
+            self.assertEqual(len(rules), 1, value)
+            self.assertTrue(rules[0].startswith("value-demote-"), rules)
+        self.assertEqual(
+            self.rules("12345", demote=False),
+            [],
+        )
 
     def test_malformed_encoding_is_safe(self):
         for value in ("%", "%E0%A4%A", "%zz%2e", "%FF/%FE"):
@@ -734,7 +746,7 @@ class TestReportFormats(unittest.TestCase):
 
     def test_sarif_minimum_requirements(self):
         payload = json.loads(report.render_sarif(self.build_report()))
-        self.assertEqual(payload["version"], "2.1.0")
+        self.assertEqual(payload["version"], "2.1.0")  # SARIF spec version
         self.assertIn("$schema", payload)
         run = payload["runs"][0]
         driver = run["tool"]["driver"]
@@ -1134,7 +1146,7 @@ class TestSafety(unittest.TestCase):
             "__future__", "argparse", "csv", "dataclasses", "io", "json", "os",
             "re", "sys", "typing", "unicodedata", "urllib.parse", "collections",
             "pathlib", "textwrap", "xml", "xml.etree", "xml.etree.ElementTree",
-            "base64", "copy", "hashlib", "html",
+            "base64", "copy", "hashlib", "html", "time",
         }
         for path in project_modules():
             tree = ast.parse(path.read_text(encoding="utf-8"))

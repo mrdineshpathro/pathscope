@@ -14,7 +14,15 @@ Neither signal is a vulnerability test. They rank reading order. All tables
 live at module level so a user can adjust them without touching logic.
 
 Scoring: every :class:`Evidence` carries a weight; the score is their sum,
-clamped to ``0..100``. ``docs/README`` documents each rule and its weight.
+clamped to ``0..100``. Default weights live in :mod:`pathscope.rules` so they
+can be listed (``--list-rules``), overridden (``--rules``) and disabled
+(``--disable-rule``). ``--explain`` prints the effective trace for one name.
+
+Names are matched after folding diacritics and compatibility characters, and
+optionally against multilingual term packs plus leet spellings (``f1le``).
+Values are additionally checked for shapes that *do not* look like paths
+(UUIDs, hashes, JWTs, base64, e-mail, IPs, booleans/numbers) and demoted with
+an explicit, visible negative rule.
 """
 
 from __future__ import annotations
@@ -23,21 +31,27 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, Iterable, List, Tuple
 
+from . import naming, valueshape
+from .rules import (
+    DEFAULT_BOOK,
+    GENERIC_BONUS,
+    MULTIWORD_BONUS,
+    PREFIX_DISCOUNT,
+    RULE_INDEX,
+    STRONG_NAME_WEIGHT,
+    SUFFIX_DISCOUNT,
+    RuleBook,
+)
 from .textutil import MAX_DECODE_PASSES, decode_forms, sanitize_text
 
 NAME_CAP = 45
 VALUE_CAP = 55
 MAX_SCORE = 100
 
-#: Weight for an exact, strong name term.
-STRONG_NAME_WEIGHT = 35
-#: Extra weight when a strong term is part of a multiword name (``download_file``).
-MULTIWORD_BONUS = 5
-#: Discount for ``name-prefix`` and ``name-suffix`` matches.
-PREFIX_DISCOUNT = 7
-SUFFIX_DISCOUNT = 12
-#: Bonus when a generic name (``image``, ``target`` ...) has a path-like value.
-GENERIC_BONUS = 10
+#: Section headings used by ``--list-rules``/``--explain``.
+SECTION_NAME = "name"
+SECTION_VALUE = "value"
+SECTION_DEMOTION = "demotion"
 
 # ---------------------------------------------------------------------------
 # Parameter-name vocabulary
@@ -162,16 +176,18 @@ _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
 _DIGIT_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[0-9])|(?<=[0-9])(?=[a-z])")
 
 
-def tokenize_name(name: str) -> List[str]:
-    """Split a parameter name into lowercase tokens.
+def tokenize_name(name: str, fold: bool = True) -> List[str]:
+    """Split a parameter name into lowercase ASCII tokens.
 
     ``fileName``    -> ``['file', 'name']``
     ``base_path``   -> ``['base', 'path']``
     ``X-File-Path`` -> ``['x', 'file', 'path']``
+    ``fıle``        -> ``['file']`` (diacritics are folded first)
     """
     if not name:
         return []
-    text = sanitize_text(name).strip()
+    cleaned = sanitize_text(name).strip()
+    text = naming.fold_name(cleaned) if fold else cleaned
     tokens: List[str] = []
     for chunk in _NON_ALNUM_RE.split(_CAMEL_SPLIT_RE.sub(" ", text)):
         for piece in _DIGIT_SPLIT_RE.split(chunk):
@@ -201,68 +217,206 @@ def extension_of(text: str) -> str:
 # ---------------------------------------------------------------------------
 # Name analysis
 # ---------------------------------------------------------------------------
+def _weight(book: RuleBook, rule: str) -> int:
+    """Effective weight for ``rule`` in ``book`` (0 when disabled)."""
+    return book.weight(rule)
+
+
+def _books(book: RuleBook, rule: str, reason: str, layer: str) -> List[Evidence]:
+    """Build Evidence only when the rule is enabled and has a non-zero weight."""
+    weight = _weight(book, rule)
+    if book.is_disabled(rule) or weight == 0:
+        return []
+    if reason.endswith(")"):
+        # Replace the default "(+N)" tail with the effective weight so that an
+        # overridden rule is described accurately in every report.
+        reason = reason[: reason.rfind(" (")] + f" ({weight:+d})"
+    return [Evidence(rule, reason, weight, layer)]
+
+
+def _weak_name_evidence(book: RuleBook) -> List[Evidence]:
+    return _books(
+        book,
+        "name-weak",
+        "multiword parameter name without a path term (weak, +5)",
+        "name",
+    )
+
+
+def _generic_name_evidence() -> List[Evidence]:
+    """Zero-weight context marker; kept even at weight 0 so pairing works."""
+    weight = DEFAULT_BOOK.weight("name-generic")
+    return [
+        Evidence(
+            "name-generic",
+            "parameter name is generic (image/target/ref/...): considered only "
+            "when its value is path-like (+0)",
+            weight,
+            "name",
+        )
+    ]
+
+
 def analyze_name(
-    name: str, extra_terms: Iterable[str] = (), weak_names: bool = True
+    name: str,
+    extra_terms: Iterable[str] = (),
+    weak_names: bool = True,
+    *,
+    book: RuleBook = DEFAULT_BOOK,
+    languages: Tuple[str, ...] = (),
+    fold: bool = True,
 ) -> List[Evidence]:
     """Return name-based evidence.
 
-    Rules:
-      ``name-custom``    exact user-configured term, +30
-      ``name-exact``     exact built-in path term, +35 (+5 multiword)
-      ``name-compound``  the whole name is a known compound, +35
-      ``name-prefix``    name starts with a path term, +28
-      ``name-suffix``    name ends with a path term, +23
-      ``name-generic``   generic name (image/target/...), +0 (context only)
-      ``name-weak``      multiword name without a term, +5 (never alone)
+    Rules (weights from ``book``):
+      ``name-custom``    exact user-configured term
+      ``name-exact``     exact built-in path term (+multiword bonus)
+      ``name-compound``  the whole name is a known compound
+      ``name-prefix``    name starts with a path term
+      ``name-suffix``    name ends with a path term
+      ``name-folded``    term appears only after diacritic/compatibility folding
+      ``name-leet``      term appears only after leet expansion (``f1le``)
+      ``name-i18n``      term from a non-English term pack
+      ``name-i18n-fold`` as above, only after folding
+      ``name-generic``   generic name (image/target/...), 0 (context only)
+      ``name-weak``      multiword name without a path term (never alone)
     """
-    tokens = tokenize_name(name)
+    if not name:
+        return []
+    tokens = tokenize_name(name, fold=fold)
     if not tokens:
         return []
     joined = "".join(tokens)
-    lowered = sanitize_text(name).lower()
 
     custom = {term.strip().lower().replace("-", "_") for term in extra_terms if term.strip()}
     path_terms = PATH_NAME_TERMS | (custom - GENERIC_NAME_TERMS)
 
     # Configured terms may be single tokens ("blob") or compounds ("cdn_blob").
+    canonical_names = {joined, sanitize_text(name).lower(), canonical_name(name)}
     custom_candidates = [token for token in tokens if token in custom]
-    custom_candidates += [name for name in (joined, lowered, canonical_name(name)) if name in custom]
+    custom_candidates += [candidate for candidate in canonical_names if candidate in custom]
     builtin_hit = any(token in PATH_NAME_TERMS for token in tokens)
     if custom_candidates and not builtin_hit:
         term = custom_candidates[0]
-        return [
-            Evidence(
-                "name-custom",
-                f"parameter name contains configured term '{term}' (+30)",
-                30,
-                "name",
-            )
-        ]
+        return _books(
+            book,
+            "name-custom",
+            f"parameter name contains configured term '{term}' (+30)",
+            "name",
+        )
 
     hits = [token for token in tokens if token in path_terms]
     if hits:
         best = max(hits, key=len)
         bonus = MULTIWORD_BONUS if len(tokens) > 1 else 0
         suffix = f", +{bonus} multiword" if bonus else ""
+        weight = _weight(book, "name-exact") + bonus
+        if book.is_disabled("name-exact"):
+            return []
         return [
             Evidence(
                 "name-exact",
-                f"parameter name contains path-related term '{best}' "
-                f"(+{STRONG_NAME_WEIGHT}{suffix})",
-                STRONG_NAME_WEIGHT + bonus,
+                f"parameter name contains path-related term '{best}' ({weight:+d}{suffix})",
+                weight,
                 "name",
             )
         ]
 
-    if "_" not in joined and joined in path_terms and len(joined) > 4:
-        return [
-            Evidence(
-                "name-compound",
-                f"parameter name '{lowered}' is a known path compound (+{STRONG_NAME_WEIGHT})",
-                STRONG_NAME_WEIGHT,
+    # A term can also hide in a folded or de-leeted spelling.
+    if fold:
+        folded_joined = "".join(tokenize_name(naming.fold_name(name)))
+        if folded_joined != joined:
+            folded_hits = [
+                term for term in path_terms if len(term) >= 4 and term in folded_joined
+            ]
+            if folded_hits:
+                evidence = _books(
+                    book,
+                    "name-folded",
+                    "parameter name matches a path term only after diacritic/"
+                    f"compatibility folding ('{max(folded_hits, key=len)}') (+20)",
+                    "name",
+                )
+                if evidence:
+                    return evidence
+
+        leet_hits: List[str] = []
+        leet_candidates = _NON_ALNUM_RE.split(
+            naming.fold_name(sanitize_text(name)).lower()
+        )
+        for token in [item for item in leet_candidates if len(item) >= 3]:
+            for variant in naming.leet_variants(token):
+                found = [term for term in path_terms if len(term) >= 4 and term in variant]
+                if found:
+                    leet_hits.append(max(found, key=len))
+                    break
+            if leet_hits:
+                break
+        if leet_hits:
+            evidence = _books(
+                book,
+                "name-leet",
+                f"parameter name matches path term '{leet_hits[0]}' only after leet "
+                "expansion (+12)",
                 "name",
             )
-        ]
+            if evidence:
+                return evidence
+
+    # Non-English term packs (German, Spanish, ...). A token that already
+    # exists in an English table (generic words like "image"/"document") is
+    # never re-labelled as foreign.
+    language_hits: List[Tuple[str, str, bool]] = []
+    if languages:
+        packs = naming.language_terms(languages)
+        english_tokens = PATH_NAME_TERMS | GENERIC_NAME_TERMS
+        # ``sanitize_text`` already applies NFKC, which removes the accents
+        # that NFKD folding would normally strip. So a folded-only match is one
+        # that still needed folding *after* sanitisation (e.g. dotless "ı").
+        # Join with the same rule tokenisation uses (ASCII punctuation only),
+        # so accented letters survive into ``plain_joined`` and a match there
+        # really means "no folding was needed".
+        sanitized = sanitize_text(name)
+        folded_joined = "".join(tokenize_name(naming.fold_name(sanitized)))
+        plain_joined = "".join(tokenize_name(sanitized, fold=False))
+        for tag, terms in packs.items():
+            for term in terms:
+                if len(term) < 4 or term in english_tokens:
+                    continue
+                # Order matters: a spelling that needed folding is a weaker
+                # signal even though the folded tokens would also match.
+                if term in folded_joined and term not in plain_joined:
+                    language_hits.append((tag, term, True))
+                elif term in tokens or term in plain_joined:
+                    language_hits.append((tag, term, False))
+    if language_hits:
+        tag, term, folded = max(language_hits, key=lambda item: (len(item[1]), item[1]))
+        label = naming.LANGUAGE_LABELS.get(tag, tag)
+        if folded:
+            evidence = _books(
+                book,
+                "name-i18n-fold",
+                f"parameter name matches {label} path term '{term}' only after "
+                "folding (+21)",
+                "name",
+            )
+        else:
+            evidence = _books(
+                book,
+                "name-i18n",
+                f"parameter name contains {label} path-related term '{term}' (+25)",
+                "name",
+            )
+        if evidence:
+            return evidence
+
+    if "_" not in joined and joined in path_terms and len(joined) > 4:
+        return _books(
+            book,
+            "name-compound",
+            f"parameter name '{joined}' is a known path compound (+35)",
+            "name",
+        )
 
     # Prefix/suffix matching keeps only whole-word boundaries so that
     # "urlencoded" is not read as "url" and "landscape" is not read as "page".
@@ -278,46 +432,37 @@ def analyze_name(
             suffix_match = term
             break
     if prefix_match:
-        weight = STRONG_NAME_WEIGHT - PREFIX_DISCOUNT
-        return [
-            Evidence(
-                "name-prefix",
-                f"parameter name starts with path-related term '{prefix_match}' (+{weight})",
-                weight,
-                "name",
-            )
-        ]
+        weight = _weight(book, "name-prefix")
+        if not book.is_disabled("name-prefix") and weight:
+            return [
+                Evidence(
+                    "name-prefix",
+                    f"parameter name starts with path-related term '{prefix_match}' "
+                    f"({weight:+d})",
+                    weight,
+                    "name",
+                )
+            ]
     if suffix_match:
-        weight = STRONG_NAME_WEIGHT - SUFFIX_DISCOUNT
-        return [
-            Evidence(
-                "name-suffix",
-                f"parameter name ends with path-related term '{suffix_match}' (+{weight})",
-                weight,
-                "name",
-            )
-        ]
+        weight = _weight(book, "name-suffix")
+        if not book.is_disabled("name-suffix") and weight:
+            return [
+                Evidence(
+                    "name-suffix",
+                    f"parameter name ends with path-related term '{suffix_match}' "
+                    f"({weight:+d})",
+                    weight,
+                    "name",
+                )
+            ]
 
     if any(token in GENERIC_NAME_TERMS for token in tokens):
-        return [
-            Evidence(
-                "name-generic",
-                "parameter name is generic (image/target/ref/...): considered only "
-                "when its value is path-like (+0)",
-                0,
-                "name",
-            )
-        ]
+        if book.is_disabled("name-generic"):
+            return []
+        return _generic_name_evidence()
 
     if len(tokens) > 1 and weak_names:
-        return [
-            Evidence(
-                "name-weak",
-                "multiword parameter name without a path term (weak, +5)",
-                5,
-                "name",
-            )
-        ]
+        return _weak_name_evidence(book)
     return []
 
 
@@ -328,8 +473,26 @@ def _is_segment_traversal(text: str) -> bool:
     return bool(SEGMENT_TRAVERSAL_RE.search(text))
 
 
+def _value_evidence(
+    book: RuleBook, rule: str, reason: str, default_weight: int
+) -> List[Evidence]:
+    """Value-layer evidence with the effective weight (and disabled check)."""
+    if book.is_disabled(rule):
+        return []
+    weight = book.weight(rule)
+    if weight == 0:
+        return []
+    if reason.endswith(")"):
+        reason = reason[: reason.rfind(" (")] + f" ({weight:+d})"
+    return [Evidence(rule, reason, weight, "value")]
+
+
 def analyze_value(
-    value: str, max_decode_passes: int = MAX_DECODE_PASSES
+    value: str,
+    max_decode_passes: int = MAX_DECODE_PASSES,
+    *,
+    book: RuleBook = DEFAULT_BOOK,
+    demote: bool = True,
 ) -> List[Evidence]:
     """Return value-based evidence. The value is treated purely as a string.
 
@@ -343,8 +506,9 @@ def analyze_value(
       ``value-absolute``           starts with ``/`` (but not ``//``), +12
       ``value-multi-segment``      2+ path separators, +6
       ``value-extension``          known file extension at the end, +8
+      ``value-path-list``          semicolon/comma separated paths, +5
       ``value-full-url``           an ``scheme://`` URL, -10
-      ``value-encoded``            informational only (0)
+      ``value-demote-*``           UUID/hash/JWT/base64/e-mail/IP/scalar, negative
     """
     raw = sanitize_text(value or "")
     if not raw:
@@ -366,41 +530,41 @@ def analyze_value(
             )
         )
     if "%2f" in lowered_raw or "%5c" in lowered_raw:
-        evidence.append(
-            Evidence(
+        evidence.extend(
+            _value_evidence(
+                book,
                 "value-encoded-slash",
                 "value contains an encoded slash or backslash (%2f / %5c) (+12)",
                 12,
-                "value",
             )
         )
     if max_pass >= 2:
-        evidence.append(
-            Evidence(
+        evidence.extend(
+            _value_evidence(
+                book,
                 "value-double-encoded",
                 f"value required {max_pass} decoding passes (nested encoding) (+10)",
                 10,
-                "value",
             )
         )
 
     if _is_segment_traversal(raw):
-        evidence.append(
-            Evidence(
+        evidence.extend(
+            _value_evidence(
+                book,
                 "value-traversal",
                 "value contains a '..' path segment ('../', '..\\' or bare '..') (+30)",
                 30,
-                "value",
             )
         )
         shape = raw
     elif _is_segment_traversal(deepest):
-        evidence.append(
-            Evidence(
+        evidence.extend(
+            _value_evidence(
+                book,
                 "value-encoded-traversal",
                 "value contains a '..' segment only after percent-decoding (+15)",
                 15,
-                "value",
             )
         )
         shape = deepest
@@ -408,40 +572,40 @@ def analyze_value(
         shape = deepest
 
     if WINDOWS_DRIVE_RE.match(shape):
-        evidence.append(
-            Evidence(
+        evidence.extend(
+            _value_evidence(
+                book,
                 "value-windows-drive",
                 "value looks like a Windows drive path ('C:\\...') (+15)",
                 15,
-                "value",
             )
         )
     elif UNC_PATH_RE.match(shape):
-        evidence.append(
-            Evidence(
+        evidence.extend(
+            _value_evidence(
+                book,
                 "value-unc",
                 "value looks like a Windows UNC path ('\\\\server\\share') (+15)",
                 15,
-                "value",
             )
         )
     elif ABSOLUTE_PATH_RE.match(shape):
-        evidence.append(
-            Evidence(
+        evidence.extend(
+            _value_evidence(
+                book,
                 "value-absolute",
                 "value starts with a path separator (absolute-looking) (+12)",
                 12,
-                "value",
             )
         )
 
     if FULL_URL_RE.match(shape):
-        evidence.append(
-            Evidence(
+        evidence.extend(
+            _value_evidence(
+                book,
                 "value-full-url",
                 "value is a full URL rather than a local path (-10)",
                 -10,
-                "value",
             )
         )
     else:
@@ -451,37 +615,56 @@ def analyze_value(
         if _is_segment_traversal(shape):
             separators = max(0, separators - 1)
         if separators >= 2:
-            evidence.append(
-                Evidence(
+            evidence.extend(
+                _value_evidence(
+                    book,
                     "value-multi-segment",
                     f"value contains {separators} path separators (+6)",
                     6,
-                    "value",
                 )
             )
         extension = extension_of(shape)
         if extension:
-            evidence.append(
-                Evidence(
+            evidence.extend(
+                _value_evidence(
+                    book,
                     "value-extension",
                     f"value ends with a file-like extension '.{extension}' (+8)",
                     8,
-                    "value",
                 )
             )
         if separators and any(sep in shape for sep in (";", ",")):
-            evidence.append(
-                Evidence(
+            evidence.extend(
+                _value_evidence(
+                    book,
                     "value-path-list",
                     "value looks like a semicolon/comma separated list of paths (+5)",
                     5,
-                    "value",
                 )
             )
+
+    if demote:
+        evidence.extend(demotion_evidence(raw, book))
 
     # Percent-encoding alone is not a path signal; drop the placeholder so the
     # evidence list only contains scoring rules.
     return [item for item in evidence if item.weight != 0]
+
+
+def demotion_evidence(value: str, book: RuleBook = DEFAULT_BOOK) -> List[Evidence]:
+    """Negative evidence for value shapes that do not look like paths."""
+    evidence: List[Evidence] = []
+    for rule, reason in valueshape.demotions(sanitize_text(value)):
+        if book.is_disabled(rule):
+            continue
+        weight = book.weight(rule)
+        if weight == 0:
+            continue
+        if weight > 0:  # a positive override would invert the rule's meaning
+            weight = -weight
+        reason = reason[: reason.rfind(" (")] + f" ({weight:+d})" if reason.endswith(")") else reason
+        evidence.append(Evidence(rule, reason, weight, "value"))
+    return evidence
 
 
 # ---------------------------------------------------------------------------
@@ -496,6 +679,10 @@ def analyze_parameter(
     ignore: Iterable[str] = (),
     min_score: int = 25,
     weak_names: bool = True,
+    book: RuleBook = DEFAULT_BOOK,
+    languages: Tuple[str, ...] = (),
+    fold: bool = True,
+    demote: bool = True,
 ) -> Analysis:
     """Combine name and value evidence for one parameter.
 
@@ -506,8 +693,15 @@ def analyze_parameter(
     if canonical_name(name) in {canonical_name(item) for item in ignore}:
         return Analysis(name=name)
 
-    name_evidence = analyze_name(name, extra_terms, weak_names=weak_names)
-    value_evidence = analyze_value(value, max_decode_passes)
+    name_evidence = analyze_name(
+        name,
+        extra_terms,
+        weak_names=weak_names,
+        book=book,
+        languages=languages,
+        fold=fold,
+    )
+    value_evidence = analyze_value(value, max_decode_passes, book=book, demote=demote)
 
     generic = any(item.rule == "name-generic" for item in name_evidence)
     has_path_value = any(item.weight > 0 for item in value_evidence)
@@ -518,15 +712,18 @@ def analyze_parameter(
             return Analysis(name=name)
 
     evidence: List[Evidence] = list(name_evidence) + list(value_evidence)
-    if generic and has_path_value:
-        evidence.append(
-            Evidence(
-                "value-pairs-with-generic-name",
-                f"generic parameter name is paired with a path-like value (+{GENERIC_BONUS})",
-                GENERIC_BONUS,
-                "value",
+    if generic and has_path_value and not book.is_disabled("value-pairs-with-generic-name"):
+        pairing_weight = book.weight("value-pairs-with-generic-name")
+        if pairing_weight:
+            evidence.append(
+                Evidence(
+                    "value-pairs-with-generic-name",
+                    "generic parameter name is paired with a path-like value "
+                    f"({pairing_weight:+d})",
+                    pairing_weight,
+                    "value",
+                )
             )
-        )
 
     analysis = Analysis(name=name, evidence=evidence)
     if analysis.score < max(1, min_score):

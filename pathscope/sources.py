@@ -536,6 +536,11 @@ INPUT_FORMATS = (
     "ffuf",
     "nuclei",
     "recon",
+    "postman",
+    "zap",
+    "mitmproxy",
+    "graphql",
+    "cookies",
 )
 
 
@@ -566,6 +571,13 @@ def detect_input_format(text: str, path: str = "") -> str:
             return INPUT_FORMAT_URLS
 
     from .extra_formats import detect_extra_format  # local import avoids a cycle
+    from .tool_formats import detect_tool_format
+
+    # Tool exports (Postman/ZAP/mitmproxy/GraphQL/cookies) are checked before
+    # the recon fallback, which would otherwise claim any text with a URL.
+    tool = detect_tool_format(text, path)
+    if tool:
+        return tool
 
     extra = detect_extra_format(text, path)
     if extra:
@@ -573,8 +585,19 @@ def detect_input_format(text: str, path: str = "") -> str:
     return INPUT_FORMAT_URLS
 
 
+#: Formats handled by :mod:`pathscope.tool_formats`.
+TOOL_FORMATS = ("postman", "zap", "mitmproxy", "graphql", "cookies")
+
+
 def _load_extra(path_or_text: str, fmt: str, *, is_path: bool) -> "LoadResult":
     from .extra_formats import load_extra_file, load_extra_text  # local import
+
+    if fmt in TOOL_FORMATS:
+        from .tool_formats import load_tool_file, load_tool_text
+
+        if is_path:
+            return load_tool_file(path_or_text, fmt)
+        return load_tool_text(path_or_text, fmt, "stdin")
 
     if is_path:
         return load_extra_file(path_or_text, fmt)

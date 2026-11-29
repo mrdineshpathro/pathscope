@@ -9,7 +9,10 @@ Schema (all keys optional, unknown keys rejected)::
       "min_score": 25,
       "max_decode_passes": 3,
       "weak_names": true,
-      "show_values": false
+      "show_values": false,
+      "name_lang": ["de", "es"],
+      "fold_names": true,
+      "demote_shapes": true
     }
 
 Only literal terms are accepted. Regular expressions are deliberately not
@@ -54,6 +57,12 @@ class Config:
     max_decode_passes: int = MAX_DECODE_PASSES
     weak_names: bool = True
     show_values: bool = False
+    #: Term-pack languages for the name layer (``()`` = English only).
+    name_lang: List[str] = field(default_factory=list)
+    #: Fold diacritics/compatibility characters before name matching.
+    fold_names: bool = True
+    #: Demote value shapes that do not look like paths (UUID, hash, ...).
+    demote_shapes: bool = True
     source: str = ""
     extends: str = ""
     #: Which keys were present in the file (used so CLI > file > preset).
@@ -77,7 +86,14 @@ ALLOWED_KEYS = {
     "max_decode_passes",
     "weak_names",
     "show_values",
+    "name_lang",
+    "fold_names",
+    "demote_shapes",
 }
+
+#: Languages accepted in ``name_lang`` (mirrors :mod:`pathscope.naming`).
+_KNOWN_LANGUAGES = ("de", "es", "fr", "pt", "it", "nl")
+LANGUAGE_SELECTORS = ("auto", "all", "off")
 
 
 def _validate_terms(value: Any, key: str) -> List[str]:
@@ -155,6 +171,40 @@ def validate_payload(payload: Any) -> Config:
             raise ConfigError("'show_values' must be true or false")
         config.show_values = value
 
+    if "name_lang" in payload:
+        value = payload["name_lang"]
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            raise ConfigError("'name_lang' must be an array of language codes")
+        languages: List[str] = []
+        for index, item in enumerate(value):
+            if not isinstance(item, str):
+                raise ConfigError(f"'name_lang'[{index}] must be a string")
+            key = item.strip().lower()
+            if key in LANGUAGE_SELECTORS:
+                if key == "off":
+                    continue
+                languages = list(_KNOWN_LANGUAGES)
+                continue
+            if key not in _KNOWN_LANGUAGES:
+                raise ConfigError(
+                    f"'name_lang'[{index}]: unknown language '{item}' "
+                    f"(choose from {', '.join(_KNOWN_LANGUAGES)}, auto or off)"
+                )
+            if key not in languages:
+                languages.append(key)
+        if len(languages) > 32:
+            raise ConfigError("'name_lang' may list at most 32 entries")
+        config.name_lang = languages
+
+    for boolean_key in ("fold_names", "demote_shapes"):
+        if boolean_key in payload:
+            value = payload[boolean_key]
+            if not isinstance(value, bool):
+                raise ConfigError(f"'{boolean_key}' must be true or false")
+            setattr(config, boolean_key, value)
+
     return config
 
 
@@ -202,6 +252,19 @@ def merge_configs(base: Config, overlay: Config) -> Config:
         ),
         show_values=(
             overlay.show_values if overlay.is_explicit("show_values") else base.show_values
+        ),
+        name_lang=(
+            list(dict.fromkeys(list(base.name_lang) + list(overlay.name_lang)))
+            if overlay.is_explicit("name_lang")
+            else list(base.name_lang)
+        ),
+        fold_names=(
+            overlay.fold_names if overlay.is_explicit("fold_names") else base.fold_names
+        ),
+        demote_shapes=(
+            overlay.demote_shapes
+            if overlay.is_explicit("demote_shapes")
+            else base.demote_shapes
         ),
         source=overlay.source or base.source,
         extends=overlay.extends or base.extends,
@@ -275,6 +338,9 @@ def describe_schema() -> Tuple[str, ...]:
         '  "max_decode_passes": 3                     integer 0-5',
         '  "weak_names": true                         boolean',
         '  "show_values": false                       boolean',
+        '  "name_lang": ["de", "es"]                  term packs (auto/off)',
+        '  "fold_names": true                         diacritic/compat folding',
+        '  "demote_shapes": true                      UUID/hash/scalar demotion',
     )
 
 
@@ -287,6 +353,9 @@ def dump_example() -> Dict[str, object]:
         "max_decode_passes": 3,
         "weak_names": True,
         "show_values": False,
+        "name_lang": ["de", "es"],
+        "fold_names": True,
+        "demote_shapes": True,
     }
 
 

@@ -8,11 +8,13 @@ objects, analyses their parameters as strings, and returns
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 from .heuristics import Analysis, analyze_parameter, canonical_name
+from .rules import DEFAULT_BOOK, RuleBook
 from .sources import LOCATION_QUERY, Parameter, Request
 from .textutil import MAX_DECODE_PASSES, sanitize_text, truncate
 
@@ -20,6 +22,15 @@ from .textutil import MAX_DECODE_PASSES, sanitize_text, truncate
 DEFAULT_MIN_SCORE = 25
 
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+
+#: How repeated findings are collapsed.
+DEDUPE_PATH = "path"
+DEDUPE_PARAM = "param"
+DEDUPE_NONE = "none"
+DEDUPE_MODES = (DEDUPE_PATH, DEDUPE_PARAM, DEDUPE_NONE)
+
+LOGICAL_RULE_PREFIXES = ("value-demote-",)
 
 
 @dataclass(frozen=True)
@@ -32,6 +43,21 @@ class AnalysisOptions:
     ignore_params: Tuple[str, ...] = ()
     show_values: bool = False
     weak_names: bool = True
+    #: Effective rule weights (see :mod:`pathscope.rules`).
+    book: RuleBook = DEFAULT_BOOK
+    #: Term-pack languages for the name layer (``()`` = English only).
+    name_lang: Tuple[str, ...] = ()
+    fold_names: bool = True
+    demote_shapes: bool = True
+    #: One of ``path`` (default), ``param`` or ``none``.
+    dedupe_by: str = DEDUPE_PATH
+    #: Maximum number of input entries to analyze (0 = unlimited).
+    max_entries: int = 0
+    #: Record phase timings on the report (``--stats``).
+    measure: bool = False
+
+    def with_book(self, book: RuleBook) -> "AnalysisOptions":
+        return replace(self, book=book)
 
 
 @dataclass
@@ -99,6 +125,14 @@ class Report:
     baseline_source: str = ""
     #: Findings that were reported by the baseline but are no longer present.
     resolved: List[Dict[str, object]] = field(default_factory=list)
+    #: Input entries ignored because of ``--max-entries``.
+    truncated_entries: int = 0
+    #: Phase timings (only filled when ``--stats`` was requested).
+    stats: Dict[str, float] = field(default_factory=dict)
+    #: Effective rule configuration, for the JSON payload.
+    rules: Dict[str, int] = field(default_factory=dict)
+    rules_source: str = ""
+    name_lang: Tuple[str, ...] = ()
 
     @property
     def candidate_count(self) -> int:
@@ -170,11 +204,24 @@ def analyze_requests(
         min_score=options.min_score,
         show_values=options.show_values,
         sources=sorted({request.source_label for request in requests}),
+        rules=options.book.as_dict(),
+        rules_source=options.book.source or "defaults",
+        name_lang=tuple(options.name_lang),
     )
     ignored = {canonical_name(item) for item in options.ignore_params if item}
 
     findings: List[Finding] = []
-    for request in _dedupe_requests(requests):
+    started = time.perf_counter()
+    entries = _dedupe_requests(requests)
+    if options.max_entries and len(entries) > options.max_entries:
+        entries = entries[: options.max_entries]
+        report.truncated_entries = len(_dedupe_requests(requests)) - options.max_entries
+        report.warnings.append(
+            f"--max-entries={options.max_entries}: analysis truncated; "
+            f"{report.truncated_entries} input entr(ies) ignored"
+        )
+    analyse_started = time.perf_counter()
+    for request in entries:
         report.requests_analyzed += 1
         resource = _safe_resource(request)
         for canonical, occurrences in _group_parameters(request.parameters):
@@ -193,6 +240,10 @@ def analyze_requests(
                     ignore=options.ignore_params,
                     min_score=options.min_score,
                     weak_names=options.weak_names,
+                    book=options.book,
+                    languages=options.name_lang,
+                    fold=options.fold_names,
+                    demote=options.demote_shapes,
                 )
                 if analysis.evidence and (best is None or analysis.score > best.score):
                     best = analysis
@@ -240,10 +291,54 @@ def analyze_requests(
             truncate(item.resource, 300),
         )
     )
+    if options.dedupe_by != DEDUPE_NONE:
+        findings = _collapse_findings(findings, options.dedupe_by)
     for index, finding in enumerate(findings, start=1):
         finding.index = index
     report.findings = findings
+    if options.measure:
+        report.stats = {
+            "parse_seconds": round(report.stats.get("parse_seconds", 0.0), 4),
+            "analyze_seconds": round(time.perf_counter() - analyse_started, 4),
+            "total_seconds": round(time.perf_counter() - started, 4),
+            "input_entries": len(entries),
+            "findings": len(findings),
+        }
     return report
+
+
+def _collapse_findings(findings: List[Finding], mode: str) -> List[Finding]:
+    """Collapse the same parameter seen on several resources.
+
+    ``path``  one finding per host + location + parameter (default; the
+              occurrence count says how many resources mapped to it)
+    ``param`` one finding per parameter name, across hosts
+    ``none``  every (resource, parameter) pair stays separate
+    """
+    if mode == DEDUPE_PATH:
+        key = lambda f: (f.host, f.location, canonical_name(f.parameter))  # noqa: E731
+    elif mode == DEDUPE_PARAM:
+        key = lambda f: canonical_name(f.parameter)  # noqa: E731
+    else:  # pragma: no cover - guarded by the caller
+        return findings
+
+    collapsed: List[Finding] = []
+    seen: Dict[Tuple, Finding] = {}
+    for finding in findings:
+        lookup = key(finding)
+        existing = seen.get(lookup)
+        if existing is None:
+            seen[lookup] = finding
+            collapsed.append(finding)
+            continue
+        existing.occurrences += finding.occurrences
+        if finding.resource != existing.resource:
+            existing.note = (
+                f"also seen on {finding.resource}"
+                if not existing.note
+                else existing.note
+            )
+    return collapsed
 
 
 # ---------------------------------------------------------------------------

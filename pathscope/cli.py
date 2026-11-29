@@ -33,7 +33,10 @@ from .presets import (
     describe_presets,
     resolve_preset,
 )
+from .naming import describe_languages, parse_languages
+from . import ci as ci_module
 from .config import Config, ConfigError, describe_schema, load_config, merge_ignore
+from .policy import PolicyError, Policy, evaluate as evaluate_policy, load_policy, parse_inline_policy, starter_policy
 from .detector import (
     DEFAULT_MIN_SCORE,
     AnalysisOptions,
@@ -44,9 +47,12 @@ from .detector import (
 )
 from .heuristics import analyze_parameter
 from .report import (
-    FORMAT_JSON,
-    FORMAT_MARKDOWN,
+    FORMAT_CSV,
     FORMAT_HTML,
+    FORMAT_JSON,
+    FORMAT_JUNIT,
+    FORMAT_MARKDOWN,
+    FORMAT_SARIF,
     FORMAT_TEXT,
     FORMATS,
     Palette,
@@ -56,6 +62,15 @@ from .report import (
     render_explanation,
     supports_color,
 )
+from .progress import NullProgress, Progress
+from .rules import (
+    RuleBook,
+    RuleError,
+    format_rule_table,
+    load_rule_overrides,
+    normalize_rule_id,
+)
+from .valueshape import describe_shapes
 from .sources import (
     INPUT_FORMAT_AUTO,
     INPUT_FORMATS,
@@ -66,7 +81,12 @@ from .sources import (
     make_url_requests,
 )
 from .textutil import MAX_DECODE_PASSES
-from .writers import SUPPORTED_EXTENSIONS, write_report
+from .writers import (
+    SUPPORTED_EXTENSIONS,
+    render_html_interactive,
+    write_report,
+    writer_supports_interactive,
+)
 
 EXIT_OK = 0
 EXIT_FINDINGS = 1
@@ -102,8 +122,9 @@ def build_parser() -> argparse.ArgumentParser:
             "      --output-format to set both in one run.\n"
             "\n"
             "exit codes:\n"
-            "  0 no candidates   1 candidates with --fail-on-findings\n"
-            "  2 usage/input error   3 internal error   130 interrupted\n"
+            "  0 no candidates   1 candidates with --fail-on-findings, or a\n"
+            "                    failed --policy   2 usage/input error\n"
+            "  3 internal error   130 interrupted   (--self-test: 1 on failure)\n"
             "\n"
             "presets (--preset):\n"
             + "\n".join(describe_presets())
@@ -147,15 +168,16 @@ def build_parser() -> argparse.ArgumentParser:
         dest="format",
         choices=FORMAT_CHOICES,
         default=None,
-        metavar="{auto,urls,har,text,json,csv,sarif}",
+        metavar="{auto,urls,har,text,json,csv,sarif,junit}",
         help="input selector (har/urls/auto) or output format (text/json/csv/sarif)",
     )
     source.add_argument(
         "--input-format",
         choices=INPUT_FORMATS,
         default=None,
-        metavar="{auto,urls,har}",
-        help="force the input format for files and stdin (default: auto-detect)",
+        metavar="{auto,urls,har,...}",
+        help="force the input format for files and stdin (default: auto-detect): "
+        + ",".join(INPUT_FORMATS),
     )
 
     output = parser.add_argument_group("output")
@@ -163,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-format",
         choices=FORMATS,
         default=None,
-        metavar="{text,json,csv,sarif}",
+        metavar="{text,json,csv,sarif,markdown,html,junit}",
         help="report format written to stdout (default: text)",
     )
     output.add_argument(
@@ -196,6 +218,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--save-report",
         metavar="FILE",
         help="also write a standalone Markdown (.md) or HTML (.html) report",
+    )
+    output.add_argument(
+        "--interactive",
+        action="store_true",
+        help="with an HTML --save-report, add sorting, filtering and review "
+        "checkboxes (stored in this browser only)",
+    )
+    output.add_argument(
+        "--progress",
+        action="store_true",
+        help="show phase progress on stderr (stdout stays machine-readable)",
+    )
+    output.add_argument(
+        "--stats",
+        action="store_true",
+        help="print parse/analyze timings and counts to stderr (and JSON)",
+    )
+    output.add_argument(
+        "--github-annotations",
+        action="store_true",
+        help="print GitHub Actions ::warning/::notice annotations on stdout",
     )
     output.add_argument(
         "--top",
@@ -292,6 +335,86 @@ def build_parser() -> argparse.ArgumentParser:
         "--fail-on-findings",
         action="store_true",
         help="exit 1 when candidates are found (useful in CI); 0 when none are",
+    )
+    behaviour.add_argument(
+        "--watch",
+        metavar="FILE",
+        help="re-analyze FILE whenever it changes and print only new candidates "
+        "(Ctrl-C to stop)",
+    )
+    behaviour.add_argument(
+        "--interval",
+        type=float,
+        default=2.0,
+        metavar="SECONDS",
+        help="polling interval for --watch (default: 2)",
+    )
+
+    rules_group = parser.add_argument_group("rules and tuning")
+    rules_group.add_argument(
+        "--list-rules",
+        action="store_true",
+        help="print every rule with its effective weight and exit",
+    )
+    rules_group.add_argument(
+        "--rules",
+        metavar="FILE",
+        help="JSON weight overrides, e.g. {\"weights\": {\"name-exact\": 30}, "
+        "\"disable\": [\"name-weak\"]}",
+    )
+    rules_group.add_argument(
+        "--disable-rule",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="remove a rule from scoring; may be repeated (see --list-rules)",
+    )
+    rules_group.add_argument(
+        "--name-lang",
+        metavar="LIST",
+        default=None,
+        help="term packs: de,es,fr,pt,it,nl, auto (all) or off (default: off)",
+    )
+    rules_group.add_argument(
+        "--no-fold",
+        action="store_true",
+        help="disable diacritic/compatibility folding of parameter names",
+    )
+    rules_group.add_argument(
+        "--no-demote",
+        action="store_true",
+        help="disable value-shape demotion (UUID/hash/JWT/base64/email/IP/scalar)",
+    )
+    rules_group.add_argument(
+        "--dedupe-by",
+        choices=("path", "param", "none"),
+        default="path",
+        help="collapse repeated findings by path (default), by parameter name, or not at all",
+    )
+    rules_group.add_argument(
+        "--max-entries",
+        type=int,
+        default=0,
+        metavar="N",
+        help="analyze at most N input entries (0 = unlimited)",
+    )
+
+    ci_group = parser.add_argument_group("CI integration")
+    ci_group.add_argument(
+        "--policy",
+        metavar="FILE|JSON",
+        help="policy file (max_high/max_medium/max_low/max_total/min_score/...) "
+        "or inline JSON; exit 1 when violated",
+    )
+    ci_group.add_argument(
+        "--init-policy",
+        metavar="FILE",
+        help="write a starter policy file and exit",
+    )
+    ci_group.add_argument(
+        "--self-test",
+        action="store_true",
+        help="run built-in environment checks and exit (1 if any fail)",
     )
     return parser
 
@@ -423,9 +546,23 @@ def _merge_config(base: Config, overlay: Config) -> Config:
     """Overlay a file config on a preset base (file values win)."""
     terms = list(dict.fromkeys(list(base.name_terms) + list(overlay.name_terms)))
     ignored = list(dict.fromkeys(list(base.ignore_params) + list(overlay.ignore_params)))
+    languages = (
+        list(dict.fromkeys(list(base.name_lang) + list(overlay.name_lang)))
+        if overlay.is_explicit("name_lang")
+        else list(base.name_lang)
+    )
     return Config(
         name_terms=terms,
         ignore_params=ignored,
+        name_lang=languages,
+        fold_names=(
+            overlay.fold_names if overlay.is_explicit("fold_names") else base.fold_names
+        ),
+        demote_shapes=(
+            overlay.demote_shapes
+            if overlay.is_explicit("demote_shapes")
+            else base.demote_shapes
+        ),
         min_score=overlay.min_score if overlay.is_explicit("min_score") else base.min_score,
         max_decode_passes=(
             overlay.max_decode_passes
@@ -444,10 +581,17 @@ def _merge_config(base: Config, overlay: Config) -> Config:
     )
 
 
-def _explain(argv: argparse.Namespace, config: Config, stdout, stderr) -> int:
+def _explain(
+    argv: argparse.Namespace,
+    config: Config,
+    stdout,
+    stderr,
+    book: Optional[RuleBook] = None,
+) -> int:
     """--explain: show the scoring trace for one parameter name."""
     name = argv.explain
     min_score = config.min_score
+    book = book or RuleBook.default()
     analysis = analyze_parameter(
         name,
         getattr(argv, "explain_value", "") or "",
@@ -456,11 +600,30 @@ def _explain(argv: argparse.Namespace, config: Config, stdout, stderr) -> int:
         ignore=tuple(config.merged_ignore()),
         min_score=0,
         weak_names=config.weak_names,
+        book=book,
+        languages=tuple(config.name_lang),
+        fold=config.fold_names,
+        demote=config.demote_shapes,
     )
     colors = Palette(supports_color(stdout) and not argv.no_color)
     print(
         f"Preset/config: threshold {min_score}, max decode passes "
         f"{config.max_decode_passes}, weak names {'on' if config.weak_names else 'off'}",
+        file=stdout,
+    )
+    print(
+        f"Rules: {book.source or 'defaults'}"
+        + (f"; {len(book.disabled)} disabled" if book.disabled else "")
+        + (f"; {', '.join(book.overridden())} overridden" if book.overridden() else ""),
+        file=stdout,
+    )
+    print(
+        "Name layer: fold="
+        + ("on" if config.fold_names else "off")
+        + ", langs="
+        + (",".join(config.name_lang) if config.name_lang else "en")
+        + "; value demotion="
+        + ("on" if config.demote_shapes else "off"),
         file=stdout,
     )
     print(render_explanation(analysis, colors, name=name), file=stdout)
@@ -536,6 +699,84 @@ def collect_inputs(
     return unique
 
 
+def _build_options(args, config: Config, book: RuleBook) -> "object":
+    """Translate parsed arguments + config into AnalysisOptions."""
+    return AnalysisOptions(
+        min_score=config.min_score,
+        max_decode_passes=config.max_decode_passes,
+        extra_terms=tuple(config.merged_terms()),
+        ignore_params=tuple(merge_ignore(args.ignore_param, config)),
+        show_values=bool(args.show_values or config.show_values),
+        weak_names=config.weak_names,
+        book=book,
+        name_lang=tuple(config.name_lang),
+        fold_names=config.fold_names,
+        demote_shapes=config.demote_shapes,
+        dedupe_by=args.dedupe_by,
+        max_entries=args.max_entries,
+        measure=args.stats,
+    )
+
+
+def _resolve_rule_book(args, stderr):
+    """Build the effective RuleBook. Returns (book, code)."""
+    overrides = {}
+    disabled = list(args.disable_rule or [])
+    source = "defaults"
+    if args.rules:
+        try:
+            weights, extra_disabled = load_rule_overrides(args.rules)
+        except RuleError as exc:
+            print(f"error: {exc}", file=stderr)
+            return None, EXIT_USAGE
+        overrides = weights
+        disabled.extend(extra_disabled)
+        source = args.rules
+    try:
+        book = RuleBook.with_overrides(
+            overrides, [normalize_rule_id(name) for name in disabled], source=source
+        )
+    except RuleError as exc:
+        print(f"error: {exc}", file=stderr)
+        return None, EXIT_USAGE
+    return book, EXIT_OK
+
+
+def _resolve_policy(args, stderr):
+    """Build the CI policy from --policy (file or inline JSON)."""
+    if not args.policy:
+        return None, EXIT_OK
+    try:
+        if os.path.exists(args.policy):
+            return load_policy(args.policy), EXIT_OK
+        if args.policy.lstrip().startswith("{"):
+            return parse_inline_policy(args.policy), EXIT_OK
+        raise PolicyError(f"policy file not found: {args.policy}")
+    except PolicyError as exc:
+        print(f"error: {exc}", file=stderr)
+        return None, EXIT_USAGE
+
+
+def _handle_init_policy(args, stderr) -> int:
+    path = args.init_policy
+    if os.path.exists(path):
+        print(f"error: refusing to overwrite existing file '{path}'", file=stderr)
+        return EXIT_USAGE
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(starter_policy())
+    except OSError as exc:
+        print(f"error: cannot write '{path}': {exc.strerror or exc}", file=stderr)
+        return EXIT_USAGE
+    print(f"wrote starter CI policy to {path}", file=stderr)
+    return EXIT_OK
+
+
+def _validate_float_interval(parser, args) -> None:
+    if args.interval <= 0:
+        parser.error("--interval must be a positive number of seconds")
+
+
 def run(
     argv: Optional[Sequence[str]] = None,
     *,
@@ -554,9 +795,17 @@ def run(
     args = parser.parse_args(argv_list)
     resolve_formats(args)
     quiet = args.quiet
+    progress = Progress(args.progress, stderr) if args.progress else NullProgress()
 
+    # -- early exits -----------------------------------------------------
     if args.init_config:
         return _handle_init_config(args, stderr)
+    if args.init_policy:
+        return _handle_init_policy(args, stderr)
+    if args.self_test:
+        results = ci_module.run_selftest()
+        print(ci_module.render_selftest(results), file=stdout)
+        return EXIT_OK if all(entry["passed"] for entry in results) else EXIT_FINDINGS
 
     config, error = _apply_preset_and_config(args)
     if error:
@@ -567,12 +816,45 @@ def run(
         parser.error("--min-score must be between 0 and 100")
     if not 0 <= config.max_decode_passes <= 5:
         parser.error("--max-decode-passes must be between 0 and 5")
+    if args.max_entries < 0:
+        parser.error("--max-entries must be 0 (unlimited) or a positive number")
+
+    # CLI name/fold/demote switches override the configuration file.
+    if args.name_lang is not None:
+        try:
+            config.name_lang = list(parse_languages(args.name_lang))
+        except ValueError as exc:
+            parser.error(f"--name-lang: {exc}")
+    if args.no_fold:
+        config.fold_names = False
+    if args.no_demote:
+        config.demote_shapes = False
+
+    book, code = _resolve_rule_book(args, stderr)
+    if book is None:
+        return code
+
+    if args.list_rules:
+        for line in format_rule_table(book):
+            print(line, file=stdout)
+        reordered = book.overridden()
+        if reordered:
+            print(f"\nOverridden in this run ({book.source}): {', '.join(reordered)}")
+        return EXIT_OK
 
     if args.explain:
-        return _explain(args, config, stdout, stderr)
+        return _explain(args, config, stdout, stderr, book=book)
 
     if args.top is not None and args.top < 0:
         parser.error("--top must be 0 (all) or a positive number")
+    if args.interactive and not (
+        args.save_report and writer_supports_interactive(args.save_report)
+    ):
+        parser.error("--interactive requires an HTML --save-report FILE")
+
+    policy, code = _resolve_policy(args, stderr)
+    if policy is None and args.policy:
+        return code
 
     baseline = None
     if args.baseline:
@@ -586,15 +868,35 @@ def run(
         if baseline is None:
             baseline = suppression
         else:
-            merged = Baseline(
-                source=f"{args.baseline} + {args.suppress}",
-            )
+            merged = Baseline(source=f"{args.baseline} + {args.suppress}")
             merged.fingerprints = dict(baseline.fingerprints)
             merged.fingerprints.update(suppression.fingerprints)
             merged.entries = list(baseline.entries) + list(suppression.entries)
             baseline = merged
 
-    show_values = bool(args.show_values or config.show_values)
+    options = _build_options(args, config, book)
+
+    # -- watch mode ------------------------------------------------------
+    if args.watch:
+        _validate_float_interval(parser, args)
+        from .watch import WatchError, watch_forever  # local import keeps startup light
+
+        if not os.path.exists(args.watch):
+            print(f"error: --watch file not found: {args.watch}", file=stderr)
+            return EXIT_USAGE
+        try:
+            watch_forever(
+                args.watch,
+                options,
+                interval=args.interval,
+                input_format=args.input_format,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        except WatchError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        return EXIT_OK
 
     needs_stdin = "-" in args.input
     if stdin_text is None and needs_stdin:
@@ -602,6 +904,7 @@ def run(
     elif stdin_text is None and not args.url and not args.input and stdin_is_pipe():
         stdin_text = _read_stdin()
 
+    progress.start("reading input")
     try:
         loaded = collect_inputs(args, stdin_text)
     except InputError as exc:
@@ -610,6 +913,7 @@ def run(
     except KeyboardInterrupt:
         print("\ninterrupted", file=stderr)
         return EXIT_INTERRUPTED
+    progress.finish(f"{len(loaded.requests)} request(s)")
 
     if not quiet:
         for warning in loaded.warnings:
@@ -625,19 +929,20 @@ def run(
         print("       Try: python3 path_detector.py --help", file=stderr)
         return EXIT_USAGE
 
-    options = AnalysisOptions(
-        min_score=config.min_score,
-        max_decode_passes=config.max_decode_passes,
-        extra_terms=tuple(config.merged_terms()),
-        ignore_params=tuple(merge_ignore(args.ignore_param, config)),
-        show_values=show_values,
-        weak_names=config.weak_names,
-    )
-
     try:
+        progress.start("analyzing", len(loaded.requests))
         report_data = analyze_requests(loaded.requests, options)
-        report_data.warnings = list(loaded.warnings)
+        progress.finish(f"{report_data.candidate_count} candidate(s)")
+        analysis_warnings = list(report_data.warnings)
+        report_data.warnings = list(loaded.warnings) + analysis_warnings
         report_data.skipped = loaded.skipped
+        if not quiet:
+            for warning in analysis_warnings:
+                print(f"warning: {warning}", file=stderr)
+        report_data.stats.setdefault("parse_seconds", 0.0)
+        report_data.rules = book.as_dict()
+        report_data.rules_source = book.source
+        report_data.name_lang = tuple(config.name_lang)
         if baseline is not None:
             apply_baseline(report_data, baseline, show_known=args.show_known)
         if args.top:
@@ -645,7 +950,9 @@ def run(
             for index, finding in enumerate(report_data.findings, start=1):
                 finding.index = index
         colors = Palette(supports_color(stdout) and not args.no_color)
-        if args.summary_only:
+        if args.github_annotations:
+            rendered = ci_module.render_github_annotations(report_data)
+        elif args.summary_only:
             rendered = render_summary_only(report_data, colors)
         elif args.output_format == FORMAT_TEXT:
             rendered = render_text(report_data, colors, group_by=args.group_by)
@@ -662,13 +969,17 @@ def run(
 
     if args.save_report:
         try:
-            kind = write_report(args.save_report, report_data)
+            kind = write_report(
+                args.save_report, report_data, interactive=args.interactive
+            )
         except (OSError, ValueError) as exc:
             print(f"error: cannot write report: {exc}", file=stderr)
             return EXIT_USAGE
         if not quiet:
+            extra = " (interactive)" if args.interactive and kind == "html" else ""
             print(
-                f"pathscope: wrote {kind} report to {args.save_report}", file=stderr
+                f"pathscope: wrote {kind} report{extra} to {args.save_report}",
+                file=stderr,
             )
 
     if args.mark_reviewed:
@@ -682,13 +993,37 @@ def run(
         if code != EXIT_OK:
             return code
 
+    if args.stats:
+        stats = report_data.stats
+        print(
+            "pathscope: stats "
+            f"analyze={stats.get('analyze_seconds', 0):.3f}s "
+            f"total={stats.get('total_seconds', 0):.3f}s "
+            f"entries={stats.get('input_entries', report_data.requests_analyzed)} "
+            f"findings={stats.get('findings', report_data.candidate_count)}",
+            file=stderr,
+        )
     if not quiet:
         print(f"pathscope: {summarize(report_data)}", file=stderr)
+        if args.interactive and args.save_report:
+            print(
+                "pathscope: review marks in the interactive report stay in your browser",
+                file=stderr,
+            )
         if report_data.findings and args.output_format == FORMAT_TEXT and not args.summary_only:
             print(
                 "pathscope: candidates are for manual review, not confirmed vulnerabilities",
                 file=stderr,
             )
+
+    # -- gates: --policy first (more specific), then --fail-on-findings --
+    if policy is not None:
+        result = evaluate_policy(report_data, policy)
+        if not quiet or not result.passed:
+            print(f"pathscope: {result.describe()}", file=stderr)
+        if not result.passed:
+            return EXIT_FINDINGS
+        return EXIT_OK
 
     if args.fail_on_findings and report_data.new_count:
         return EXIT_FINDINGS

@@ -37,15 +37,22 @@ reviewing for path-traversal risk.**
 6. [Quick start](#quick-start)
 7. [Presets](#presets)
 8. [Baselines, diff and suppression](#baselines-diff-and-suppression)
-9. [Reports: text, JSON, CSV, SARIF, Markdown, HTML](#reports)
-10. [Exit codes](#exit-codes)
-11. [Detection rules](#detection-rules)
-12. [Configuration file](#configuration-file)
-13. [Tests](#tests)
-14. [Project layout](#project-layout)
-15. [Limitations](#limitations)
-16. [FAQ](#faq)
-17. [Authorization and legal](#authorization-and-legal)
+9. [Reports](#reports)
+10. [Live watch mode](#live-watch-mode)
+11. [Rule registry and tuning](#rule-registry-and-tuning)
+12. [Multilingual and folded names](#multilingual-and-folded-names)
+13. [Value-shape demotion](#value-shape-demotion)
+14. [CI integration](#ci-integration)
+15. [Scale and performance](#scale-and-performance)
+16. [Interactive HTML report](#interactive-html-report)
+17. [Exit codes](#exit-codes)
+16. [Detection rules](#detection-rules)
+17. [Configuration file](#configuration-file)
+18. [Tests](#tests)
+19. [Project layout](#project-layout)
+20. [Limitations](#limitations)
+21. [FAQ](#faq)
+22. [Authorization and legal](#authorization-and-legal)
 
 ---
 
@@ -157,17 +164,23 @@ PathScope accepts three sources, which are merged and de-duplicated:
 | OpenAPI / Swagger | `-i openapi.json` or `--format openapi` | Declared parameters become a name-only inventory (no values). |
 | Raw HTTP request | `-i request.txt` or `--format raw` | `GET /path?x=1 HTTP/1.1` + `Host`; several requests via `###` lines. |
 | Recon output | `-i httpx.txt`, `-i nuclei.jsonl`, `--format recon` | httpx/ffuf/katana/nuclei lines or JSONL, reduced to their URLs. |
+| Postman | `-i collection.json` or `--format postman` | Collection v2.0/v2.1, nested folders, query/urlencoded/formdata/raw bodies. |
+| OWASP ZAP | `-i zap.json` or `--format zap` | JSON history (`site.messages`) or alert export (`alerts[].instances`). |
+| mitmproxy | `-i flows.json` or `--format mitmproxy` | A single flow or a list of flows; query and JSON/form bodies. |
+| GraphQL | `-i introspection.json` or `--format graphql` | Argument names of the root query/mutation fields, nested args as `a.b`. |
+| Cookie jar | `-i cookies.txt` or `--format cookies` | Netscape format; **names only**, values are discarded. |
 | stdin | `cat urls.txt \| pathscope`, `pathscope -i -` | Auto-detected when no other source is given. |
 
 ### Input format
 
 * `--format auto` (default) — detects, in order: HAR (`.har`/`.har.json` or a
-  `log.entries` object), Burp XML, OpenAPI JSON, raw HTTP request, recon
-  output, then a plain URL list.
-* `--format har|burp|openapi|raw|recon|urls` — force an input format.
-* `--input-format {auto,urls,har,burp,openapi,raw,httpx,ffuf,nuclei,recon}` —
-  the same selectors under an unambiguous name. Use `--input-format` together
-  with `--format json` when you want to force the input **and** choose output.
+  `log.entries` object), a plain URL list, Postman, ZAP, GraphQL, mitmproxy,
+  cookie jar, Burp XML, OpenAPI JSON, raw HTTP request, recon output.
+* `--format har|burp|openapi|raw|recon|postman|zap|mitmproxy|graphql|cookies|urls`
+  — force an input format.
+* `--input-format {...}` — the same selectors under an unambiguous name. Use
+  `--input-format` together with `--format json` when you want to force the
+  input **and** choose output.
 
 `--format json|csv|sarif|text` selects the **output** format instead (see below).
 
@@ -216,7 +229,7 @@ Example terminal output (values hidden):
 
 ```console
 $ python3 path_detector.py --url 'https://example.test/view?file=report.pdf'
-PathScope 2.1.0 - passive path-parameter triage
+PathScope 2.2.0 - passive path-parameter triage
 ----------------------------------------------------------------
 GitHub: https://github.com/mrdineshpathro
 Instagram: https://www.instagram.com/mr_dineshpatro
@@ -403,12 +416,227 @@ stderr summary; JSON/CSV/SARIF on stdout stay valid.
 
 ---
 
+## Live watch mode
+
+A proxy keeps appending to a capture while you work. `--watch` re-reads the
+file on a timer and prints **only candidates it has not reported before**, one
+line each, so a long session stays readable.
+
+```bash
+python3 path_detector.py --watch capture.har --interval 2
+python3 path_detector.py --watch urls.txt --preset noisy --interval 5
+```
+
+```
+Watching capture.har every 2s for new candidates. Press Ctrl-C to stop. No requests are sent.
+[new] app.test        query  file       HIGH       71/100 name-exact
+[new] cdn.test        form   attachment MEDIUM     53/100 name-exact
+Stopped after 42 poll(s) in 84.0s; 2 candidate(s) seen in total.
+```
+
+* Polling only parses the file when its size/mtime changed.
+* Identity is the usual fingerprint, so the same parameter never repeats.
+* A capture that shrinks (rotated/replaced) starts a fresh baseline.
+* A missing file is a usage error (exit `2`); a transient read failure while a
+  proxy is writing is retried quietly.
+* Ctrl-C stops cleanly and prints a summary. Nothing is ever requested.
+
+---
+
+## Rule registry and tuning
+
+Every rule and its default weight is listed in `pathscope/rules.py` and is
+visible from the command line. Rules can be reweighted, disabled and explained
+without editing code.
+
+```bash
+# What rules exist, with effective weights?
+python3 path_detector.py --list-rules
+
+# Reweight and disable rules for this run (JSON)
+cat > rules.json <<'JSON'
+{
+  "weights": { "name-exact": 40, "value-weak": 0 },
+  "disable": ["name-weak"]
+}
+JSON
+python3 path_detector.py -i capture.har --rules rules.json
+
+# One-off: remove a rule just for this run
+python3 path_detector.py -i capture.har --disable-rule name-suffix
+
+# Why did (or didn't) this parameter fire?
+python3 path_detector.py --explain base_path --explain-value ../../etc/passwd
+```
+
+`--explain` prints the effective threshold, the rule book in use, every rule
+that fired with its layer, weight and reason, the total, and whether the result
+would be reported. Overridden weights are shown as `44 (default +35)`.
+
+`--disable-rule` accepts a full id (`value-traversal`) or an unambiguous short
+form (`traversal`, `uuid`). Unknown ids are rejected with exit `2`. Demotion
+rules (`value-demote-*`) may not be given a positive weight.
+
+---
+
+## Multilingual and folded names
+
+**Folding** is always on: diacritics, compatibility forms (fullwidth), exotic
+separators and invisible characters are normalised before tokenisation, so
+`fıle`, `ｆｉｌｅ` and `F_I_L_E` are all `file`. Names that only match after
+folding get the weaker `name-folded` rule (+20), never the full `name-exact`
+weight.
+
+Leet spellings are de-obfuscated for tokens of 3+ characters (`f1le` → `file`,
+`p4th` → `path`) and score `name-leet` (+12).
+
+**Term packs** add path vocabulary from other languages:
+
+| Tag | Language | Examples |
+|---|---|---|
+| `de` | German | `datei`, `pfad`, `ordner`, `herunterladen` |
+| `es` | Spanish | `archivo`, `ruta`, `carpeta`, `descargar` |
+| `fr` | French | `fichier`, `chemin`, `dossier`, `telecharger` |
+| `pt` | Portuguese | `arquivo`, `caminho`, `pasta`, `baixar` |
+| `it` | Italian | `percorso`, `cartella`, `allegato`, `scaricare` |
+| `nl` | Dutch | `bestand`, `pad`, `map`, `bijlage` |
+
+```bash
+python3 path_detector.py -i capture.har --name-lang de,es
+python3 path_detector.py -i capture.har --name-lang auto   # every pack
+```
+
+`--name-lang off` (default) keeps English only. In a configuration file use
+`"name_lang": ["de", "es"]`, `["auto"]` or `[]`. English tables always win: a
+word that is generic in English (`image`, `document`) is never re-labelled as a
+foreign finding, and a folded-only match scores `name-i18n-fold` (+21) rather
+than the full `name-i18n` (+25).
+
+`--no-fold` disables folding entirely (useful when auditing the sanitizer).
+
+---
+
+## Value-shape demotion
+
+A parameter named `file` whose value is a UUID, a hash, a JWT, a base64 blob, an
+e-mail address, an IP literal or a plain boolean/number is probably not a
+filesystem path. PathScope adds **negative** evidence for those shapes:
+
+| Rule | Weight | Shape |
+|---|---|---|
+| `value-demote-uuid` | −20 | `550e8400-e29b-41d4-a716-446655440000` |
+| `value-demote-hash` | −18 | MD5/SHA digests, `sha256:…` |
+| `value-demote-jwt` | −20 | `eyJ…​.eyJ…​.…` |
+| `value-demote-base64` | −12 | long base64 blobs |
+| `value-demote-email` | −8 | `user@example.test` |
+| `value-demote-ip` | −10 | `192.168.1.1`, `2001:db8::1` |
+| `value-demote-scalar` | −10 | `true`, `42`, `3.14`, short enums |
+
+Demotions appear in `--explain` and in every report (`rules`, `reasons`), so a
+candidate that drops below the threshold is visible rather than silently
+filtered. Tune them with `--rules`, remove them with
+`--disable-rule value-demote-uuid`, or turn the whole layer off with
+`--no-demote` / `"demote_shapes": false`.
+
+---
+
+## CI integration
+
+Four small pieces make PathScope fit a pipeline without a wrapper script.
+
+**Policy gate.** `--policy FILE` (or inline JSON) expresses what may not happen:
+
+```json
+{
+  "description": "no new high-confidence candidates",
+  "max_high": 0,
+  "max_medium": 10,
+  "max_total": 20,
+  "min_score": 0,
+  "fail_on_known": false,
+  "ignore_rules": ["name-weak"],
+  "ignore_hosts": ["static.example.test"]
+}
+```
+
+```bash
+python3 path_detector.py -i capture.har --baseline baseline.json \
+        --policy pathscope-policy.json
+python3 path_detector.py --init-policy pathscope-policy.json   # starter file
+```
+
+Only *new* findings count unless `fail_on_known` is true. Exit code `1` means
+the policy failed; the reasons are printed to stderr
+(`policy failed: max_high=0 exceeded (1 found)`).
+
+**JUnit XML.** `--output-format junit` writes one `testcase` per confidence band
+plus one per finding, so GitLab/Jenkins/Azure show each candidate:
+
+```bash
+python3 path_detector.py -i capture.har --output-format junit > pathscope.xml
+```
+
+**GitHub annotations.** `--github-annotations` prints workflow commands on
+stdout; high-confidence candidates become `::warning`, others `::notice`:
+
+```bash
+python3 path_detector.py -i capture.har --github-annotations
+```
+
+**Self-test.** `--self-test` runs ten checks about the installation (banner,
+parsing, scoring, privacy defaults, escaping, bounded decoding) and exits `1` if
+any fail. It reads no user files and uses no network.
+
+Ready-made files live in the repository: `.github/workflows/pathscope.yml`
+(runs the tests, scans an artifact if present, and honours a baseline) and
+`.pre-commit-hooks.yaml` (blocking new high-confidence candidates in changed
+captures). Both are plain YAML with no third-party actions beyond
+`actions/checkout`.
+
+---
+
+## Scale and performance
+
+| Option | Effect |
+|---|---|
+| `--dedupe-by path` | **default** — one finding per host + location + parameter; `occurrences` counts resources |
+| `--dedupe-by param` | one finding per parameter name, across hosts |
+| `--dedupe-by none` | every (resource, parameter) pair stays separate |
+| `--max-entries N` | analyse at most N input entries; the rest are reported as truncated |
+| `--stats` | parse/analyse timings and counts on stderr and in JSON |
+
+Analysis is single-pass and in-memory; a 20 000-entry HAR is bounded by
+`MAX_HAR_ENTRIES` and the JSON body limits. Use `--preset minimal` and
+`--dedupe-by path` on very large captures to keep output short, and `--top N`
+when you only want the best few. `--progress` writes phase updates to stderr and
+leaves stdout machine-readable.
+
+---
+
+## Interactive HTML report
+
+`--save-report FILE.html --interactive` writes a single self-contained page with
+sortable columns, a text filter, a confidence filter, "reviewed only" mode and
+one-click fingerprint copying. Review checkboxes are stored in the browser's
+`localStorage`; nothing is uploaded and there are no external assets, so the
+file works offline and from `file://`.
+
+```bash
+python3 path_detector.py -i capture.har --save-report triage.html --interactive
+```
+
+`--interactive` requires an `.html`/`.htm` `--save-report`; use it on a report
+you plan to hand to a human reviewer, and keep the static/Markdown writers for
+tickets and archives.
+
+---
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Analysis completed. No candidates (or candidates found without `--fail-on-findings`). |
-| `1` | `--fail-on-findings` and at least one candidate was reported (in diff mode: at least one **new** candidate). |
+| `1` | `--fail-on-findings` and at least one candidate was reported (in diff mode: at least one **new** candidate), **or** a `--policy` was violated. |
 | `2` | Usage error, unreadable/malformed input file, invalid configuration, or no usable input. |
 | `3` | Internal error while producing a report (never a crash trace). |
 | `130` | Interrupted with `Ctrl-C`. |
@@ -434,6 +662,10 @@ All rules live in `pathscope/heuristics.py` and are safe to edit.
 | `name-prefix` | +28 | the name starts with a path term (`filedata`) |
 | `name-suffix` | +23 | the name ends with a path term (`resolvepath`) |
 | `name-weak` | +5 | multiword name without a path term — never enough on its own |
+| `name-folded` | +20 | the term appears only after diacritic/compatibility folding |
+| `name-leet` | +12 | the term appears only after leet expansion (`f1le` → `file`) |
+| `name-i18n` | +25 | the term comes from an enabled language pack |
+| `name-i18n-fold` | +21 | a pack term that only matches after folding |
 | `name-generic` | 0 | generic names (`image`, `img`, `target`, `ref`, `avatar`, …) only count *with* a path-like value |
 
 `utm_source`, `gclid`, `page_size`, `urlencoded`, `landscape`, `sort` and similar
@@ -459,6 +691,7 @@ so `report..pdf` or `v1..2` never match.
 | `value-path-list` | +5 | `a.css;b.css` |
 | `value-full-url` | −10 | `https://other.test/x` (usually a redirect target) |
 | `value-pairs-with-generic-name` | +10 | `image=/static/logo.png` |
+| `value-demote-*` | −8 … −20 | UUID, hash, JWT, base64, e-mail, IP, scalar (see [Value-shape demotion](#value-shape-demotion)) |
 
 ### Confidence bands (heuristic, not exploitability)
 
@@ -477,9 +710,14 @@ reading priority, never a risk rating.
 * Add project-specific vocabulary: `--config` `name_terms` (literal strings only).
 * Silence known-noisy names: `--ignore-param NAME` (repeatable) or `--config`
   `ignore_params`.
-* Change the vocabulary permanently by editing `PATH_NAME_TERMS`,
-  `GENERIC_NAME_TERMS`, `FILE_EXTENSIONS` or the weights in `heuristics.py`;
+* Change weights at runtime with `--rules FILE` / `--disable-rule RULE`, or
+  permanently in `pathscope/rules.py`; `--list-rules` always reflects the
+  effective values.
+* Change the vocabulary by editing `PATH_NAME_TERMS`, `GENERIC_NAME_TERMS`,
+  `FILE_EXTENSIONS` (English) or `pathscope/naming.py` (other languages);
   the tests exercise these tables.
+* Widen the name layer with `--name-lang de,es,…` and narrow the value layer
+  with `--no-demote`.
 
 ---
 
@@ -487,11 +725,20 @@ reading priority, never a risk rating.
 
 ```
 python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
-                         [--format {auto,urls,har,text,json,csv,sarif}]
-                         [--input-format {auto,urls,har}]
-                         [--output-format {text,json,csv,sarif}] [--json]
-                         [--show-values] [--no-color] [--no-banner] [-q]
-                         [--ignore-param NAME] [--config FILE]
+                         [--format FORMAT] [--input-format FORMAT]
+                         [--output-format {text,json,csv,sarif,markdown,html,junit}]
+                         [--json] [--show-values] [--no-color] [--no-banner] [-q]
+                         [--save-report FILE] [--interactive] [--progress] [--stats]
+                         [--github-annotations] [--top N] [--group-by FIELD]
+                         [--summary-only] [--preset NAME] [--baseline FILE]
+                         [--suppress FILE] [--mark-reviewed FILE] [--show-known]
+                         [--explain PARAM] [--explain-value VALUE]
+                         [--init-config FILE] [--init-policy FILE]
+                         [--rules FILE] [--list-rules] [--disable-rule RULE]
+                         [--name-lang LIST] [--no-fold] [--no-demote]
+                         [--dedupe-by {path,param,none}] [--max-entries N]
+                         [--policy FILE|JSON] [--watch FILE] [--interval SECONDS]
+                         [--self-test] [--ignore-param NAME] [--config FILE]
                          [--min-score N] [--max-decode-passes N]
                          [--fail-on-findings]
 ```
@@ -522,6 +769,24 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
 | `--top N` | Show only the N best text candidates. |
 | `--group-by FIELD` | Group text output by `host`, `rule`, `confidence`, `location`. |
 | `--summary-only` | Compact counts-per-host/rule view. |
+| `--interactive` | Add sorting/filtering/review boxes to an HTML `--save-report`. |
+| `--progress` | Phase progress on stderr (stdout stays machine-readable). |
+| `--stats` | Timings and counts on stderr, and in the JSON payload. |
+| `--github-annotations` | Emit GitHub Actions annotations on stdout. |
+| `--output-format junit` | JUnit XML for CI test reports. |
+| `--list-rules` | Print every rule, effective weight and description. |
+| `--rules FILE` | JSON weight overrides (`{"weights": {...}, "disable": [...]}`). |
+| `--disable-rule RULE` | Remove a rule from scoring; repeatable. |
+| `--name-lang LIST` | Term packs: `de,es,fr,pt,it,nl`, `auto`, `off`. |
+| `--no-fold` | Disable diacritic/compatibility folding. |
+| `--no-demote` | Disable value-shape demotion. |
+| `--dedupe-by MODE` | `path` (default), `param` or `none`. |
+| `--max-entries N` | Analyse at most N input entries (0 = unlimited). |
+| `--policy FILE\|JSON` | CI gate; exit 1 when violated. |
+| `--init-policy FILE` | Write a starter policy and exit. |
+| `--watch FILE` | Re-analyse a growing capture; print new candidates only. |
+| `--interval SECONDS` | Polling interval for `--watch` (default 2). |
+| `--self-test` | Run the built-in environment checks (exit 1 on failure). |
 | `-q, --quiet` | Suppress warnings and the stderr summary. |
 | `--no-color` | Disable colour on terminals. |
 | `--no-banner` | Suppress the startup banner. |
@@ -555,6 +820,9 @@ clear error and exit code `2`.
 | `max_decode_passes` | integer | 0–5 |
 | `weak_names` | boolean | enables the weak `name-weak` rule (default `true`) |
 | `show_values` | boolean | defaults values to visible; `--show-values` also works |
+| `name_lang` | array | enabled term packs (`["de","es"]`, `["auto"]` or `[]`) |
+| `fold_names` | boolean | diacritic/compatibility folding (default `true`) |
+| `demote_shapes` | boolean | UUID/hash/scalar demotion (default `true`) |
 | `extends` | string | base preset (`minimal`/`balanced`/`noisy`) or another `.json` file, relative to this file |
 
 ```bash
@@ -579,7 +847,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/test_path_detector.py
 ```
 
-209 tests cover exactly the behaviours this tool promises:
+322 tests cover exactly the behaviours this tool promises:
 
 | Area | What is asserted |
 |---|---|
@@ -596,6 +864,14 @@ python3 tests/test_path_detector.py
 | Extra inputs | Burp XML (base64 + plain + multipart), OpenAPI query/body inventory, raw HTTP with `###`, recon lines and JSONL |
 | Reports | Markdown/HTML content and escaping, `--save-report`, SARIF fingerprints |
 | UX | `--top`, `--group-by`, `--summary-only`, `--explain` |
+| Watch mode | stable polls, new-only output, rotation, Ctrl-C, missing file |
+| Rules | registry validation, overrides, disabling, `--list-rules`, `--explain` |
+| i18n & folding | fullwidth/diacritic/leet names, packs, English-first precedence |
+| Demotion | every shape, thresholds, `--no-demote`, disabled rules |
+| CI | policy evaluation, JUnit XML, GitHub annotation escaping, self-test |
+| Tool exports | Postman, ZAP, mitmproxy, GraphQL, cookie jars (names only) |
+| Scale | dedupe modes, `--max-entries`, `--stats`, rate-limited progress |
+| Interactive | controls, escaping, self-containment, HTML-only enforcement |
 
 ---
 
@@ -614,7 +890,15 @@ pathscope/
 │   ├── config.py               # strict JSON configuration + extends
 │   ├── presets.py              # minimal / balanced / noisy postures
 │   ├── extra_formats.py        # Burp XML, OpenAPI, raw HTTP, recon exports
-│   ├── writers.py              # Markdown / HTML report files
+│   ├── rules.py                # rule registry, weights, overrides
+│   ├── naming.py               # folding, leet variants, language packs
+│   ├── valueshape.py           # UUID/hash/JWT/base64/email/IP/scalar demotion
+│   ├── tool_formats.py         # Postman, ZAP, mitmproxy, GraphQL, cookies
+│   ├── policy.py               # CI policy evaluation
+│   ├── ci.py                   # JUnit, GitHub annotations, --self-test
+│   ├── watch.py                # live re-analysis (--watch)
+│   ├── progress.py             # stderr progress (--progress)
+│   ├── writers.py              # Markdown / HTML / interactive HTML reports
 │   ├── cli.py                  # argument parsing, input merging, exit codes
 │   └── __main__.py             # enables `python3 -m pathscope`
 ├── tests/test_path_detector.py # unittest suite (offline)

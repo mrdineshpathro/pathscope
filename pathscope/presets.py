@@ -84,6 +84,9 @@ STARTER_CONFIGS = {
         '  "min_score": 50,\n'
         '  "max_decode_passes": 3,\n'
         '  "weak_names": false,\n'
+        '  "name_lang": [],\n'
+        '  "fold_names": true,\n'
+        '  "demote_shapes": true,\n'
         '  "show_values": false\n'
         '}\n'
     ),
@@ -94,6 +97,9 @@ STARTER_CONFIGS = {
         '  "min_score": 25,\n'
         '  "max_decode_passes": 3,\n'
         '  "weak_names": true,\n'
+        '  "name_lang": [],\n'
+        '  "fold_names": true,\n'
+        '  "demote_shapes": true,\n'
         '  "show_values": false\n'
         '}\n'
     ),
@@ -104,6 +110,9 @@ STARTER_CONFIGS = {
         '  "min_score": 10,\n'
         '  "max_decode_passes": 3,\n'
         '  "weak_names": true,\n'
+        '  "name_lang": [],\n'
+        '  "fold_names": true,\n'
+        '  "demote_shapes": true,\n'
         '  "show_values": false\n'
         '}\n'
     ),

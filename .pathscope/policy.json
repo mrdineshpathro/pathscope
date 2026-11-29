@@ -1,0 +1,10 @@
+{
+  "description": "Example gate: no new high-confidence candidates, at most 10 medium, 25 total",
+  "max_high": 0,
+  "max_medium": 10,
+  "max_total": 25,
+  "min_score": 0,
+  "fail_on_known": false,
+  "ignore_rules": [],
+  "ignore_hosts": []
+}

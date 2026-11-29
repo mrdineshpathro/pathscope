@@ -1,0 +1,7 @@
+# Copy to .pre-commit-config.yaml in your project and run `pre-commit install`.
+repos:
+  - repo: https://github.com/mrdineshpathro/pathscope
+    rev: v2.2.0
+    hooks:
+      - id: pathscope-selftest
+      - id: pathscope-no-new-high

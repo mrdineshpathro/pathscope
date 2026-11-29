@@ -23,7 +23,16 @@ FORMAT_CSV = "csv"
 FORMAT_SARIF = "sarif"
 FORMAT_MARKDOWN = "markdown"
 FORMAT_HTML = "html"
-FORMATS = (FORMAT_TEXT, FORMAT_JSON, FORMAT_CSV, FORMAT_SARIF, FORMAT_MARKDOWN, FORMAT_HTML)
+FORMAT_JUNIT = "junit"
+FORMATS = (
+    FORMAT_TEXT,
+    FORMAT_JSON,
+    FORMAT_CSV,
+    FORMAT_SARIF,
+    FORMAT_MARKDOWN,
+    FORMAT_HTML,
+    FORMAT_JUNIT,
+)
 
 #: Human label for a confidence band (never an exploitability claim).
 CONFIDENCE_LABELS = {
@@ -237,7 +246,12 @@ def build_json_payload(report: Report) -> Dict[str, object]:
             "new": report.new_count,
             "known": report.known_count,
             "resolved": len(report.resolved),
+            "truncated_entries": report.truncated_entries,
         },
+        "rules": dict(report.rules),
+        "rules_source": report.rules_source,
+        "name_lang": list(report.name_lang),
+        "stats": dict(report.stats),
         "warnings": list(report.warnings),
         "findings": [finding.as_dict() for finding in report.findings],
         "links": {
@@ -398,6 +412,10 @@ def render_sarif(report: Report) -> str:
 def render(report: Report, output_format: str, colors: Palette) -> str:
     from .writers import render_html, render_markdown  # local import avoids a cycle
 
+    if output_format == FORMAT_JUNIT:
+        from .ci import render_junit  # local import avoids a cycle
+
+        return render_junit(report)
     if output_format == FORMAT_JSON:
         return render_json(report)
     if output_format == FORMAT_CSV:
