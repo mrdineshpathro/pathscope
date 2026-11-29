@@ -16,7 +16,9 @@ Nothing here leaves the machine, and no parameter value is ever stored.
 
 from __future__ import annotations
 
+import calendar
 import os
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -24,7 +26,7 @@ from typing import Dict, Iterable, List, Optional
 
 from .detector import Finding
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: Review statuses accepted on the command line.
 STATUS_REVIEWED = "reviewed"
@@ -51,7 +53,9 @@ CREATE TABLE IF NOT EXISTS reviews (
     rule TEXT NOT NULL DEFAULT '',
     score INTEGER NOT NULL DEFAULT 0,
     reviewer TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -80,6 +84,60 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+#: Accepted ``--ledger-expire`` grammars: ``30d``, ``12h``, ``90m``, ``2w``, ``none``.
+_EXPIRE_PATTERN = re.compile(r"^(\d+)\s*([smhdw])$", re.IGNORECASE)
+_EXPIRE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def parse_expiry(spec: str, *, now: Optional[str] = None) -> str:
+    """Turn ``30d`` (or ``none``) into an absolute UTC timestamp.
+
+    Returns an empty string for ``none``/``never``, meaning the review does not
+    expire. Raises :class:`LedgerError` for anything else, so a typo never
+    silently creates a review that lives forever.
+    """
+    text = (spec or "").strip().lower()
+    if text in ("", "none", "never", "no", "off"):
+        return ""
+    match = _EXPIRE_PATTERN.match(text)
+    if not match:
+        raise LedgerError(
+            f"invalid expiry '{spec}': use Ns/Nm/Nh/Nd/Nw (e.g. 30d) or 'none'"
+        )
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    seconds = amount * _EXPIRE_UNITS[unit]
+    base = _ts_to_epoch(now or _now())
+    return _epoch_to_ts(base + seconds)
+
+
+def _ts_to_epoch(stamp: str) -> float:
+    """Parse ``YYYY-MM-DDTHH:MM:SSZ`` (or a bare date) to epoch seconds."""
+    text = (stamp or "").strip()
+    if not text:
+        return time.time()
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return calendar.timegm(time.strptime(text[:19] if "%S" in fmt else text, fmt))
+        except ValueError:
+            continue
+    raise LedgerError(f"invalid timestamp '{stamp}'")
+
+
+def _epoch_to_ts(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def days_until(stamp: str, now: Optional[str] = None) -> Optional[int]:
+    """Whole days from ``now`` to ``stamp``; ``None`` for an empty stamp."""
+    if not stamp:
+        return None
+    delta = _ts_to_epoch(stamp) - _ts_to_epoch(now or _now())
+    # Floor toward zero so "5 days away" never reads as "6".
+    days = int(delta // 86400) if delta >= 0 else -int((-delta + 86399) // 86400)
+    return days
+
+
 @dataclass
 class Review:
     """One reviewed fingerprint."""
@@ -93,9 +151,59 @@ class Review:
     rule: str = ""
     score: int = 0
     reviewer: str = ""
+    owner: str = ""
     note: str = ""
+    #: ISO-8601 UTC date/time after which this review is stale. Empty = never.
+    expires_at: str = ""
     created_at: str = ""
     updated_at: str = ""
+
+    def is_expired(self, now: Optional[str] = None) -> bool:
+        """True when the review carried an expiry that has now passed."""
+        if not self.expires_at:
+            return False
+        return self.expires_at <= (now or _now())
+
+    def expires_in_days(self, now: Optional[str] = None) -> Optional[int]:
+        """Whole days until expiry (negative when overdue), or ``None``."""
+        remaining = days_until(self.expires_at, now)
+        return remaining
+
+
+#: Columns added after schema 1, with the SQL used to backfill them.
+_MIGRATIONS = (
+    ("reviews", "owner", "ALTER TABLE reviews ADD COLUMN owner TEXT NOT NULL DEFAULT ''"),
+    ("reviews", "expires_at", "ALTER TABLE reviews ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''"),
+)
+
+
+def _columns(connection: sqlite3.Connection, table: str) -> set:
+    return {
+        row[1]
+        for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+
+
+def _migrate(connection: sqlite3.Connection) -> None:
+    """Bring a ledger written by an older PathScope up to the current schema.
+
+    Old ledgers keep working: missing columns are added with neutral defaults
+    (no owner, no expiry), so nothing suddenly becomes stale.
+    """
+    existing = _columns(connection, "reviews")
+    if not existing:  # pragma: no cover - schema just created it
+        return
+    for table, column, statement in _MIGRATIONS:
+        if table == "reviews" and column not in existing:
+            connection.execute(statement)
+    version = connection.execute(
+        "SELECT value FROM meta WHERE key = 'schema_version'"
+    ).fetchone()
+    if version is not None and str(version[0]) != str(SCHEMA_VERSION):
+        connection.execute(
+            "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+            (str(SCHEMA_VERSION),),
+        )
 
 
 class Ledger:
@@ -116,6 +224,7 @@ class Ledger:
         connection.row_factory = sqlite3.Row
         try:
             connection.executescript(SCHEMA)
+            _migrate(connection)
             connection.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -154,10 +263,16 @@ class Ledger:
         rule: str = "",
         score: int = 0,
         reviewer: str = "",
+        owner: str = "",
         note: str = "",
+        expire: str = "",
         action: str = "marked",
     ) -> Review:
-        """Insert or update one review and append an audit event."""
+        """Insert or update one review and append an audit event.
+
+        ``expire`` accepts ``30d``-style durations (see :func:`parse_expiry`);
+        an existing expiry is kept unless a new one is given.
+        """
         if status not in STATUSES:
             raise LedgerError(
                 f"unknown status '{status}' (choose from {', '.join(STATUSES)})"
@@ -166,6 +281,7 @@ class Ledger:
             raise LedgerError("fingerprint must not be empty")
         connection = self.connect()
         now = _now()
+        expires_at = parse_expiry(expire, now=now) if expire else ""
         try:
             existing = connection.execute(
                 "SELECT * FROM reviews WHERE fingerprint = ?", (fingerprint,)
@@ -173,11 +289,13 @@ class Ledger:
             if existing is None:
                 connection.execute(
                     "INSERT INTO reviews(fingerprint, status, host, parameter, leaf,"
-                    " location, rule, score, reviewer, note, created_at, updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " location, rule, score, reviewer, owner, note, expires_at,"
+                    " created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         fingerprint, status, host, parameter, parameter.lower(),
-                        location, rule, int(score), reviewer, note, now, now,
+                        location, rule, int(score), reviewer, owner, note,
+                        expires_at, now, now,
                     ),
                 )
                 action = "marked"
@@ -189,10 +307,13 @@ class Ledger:
                     " location=COALESCE(NULLIF(?, ''), location),"
                     " rule=COALESCE(NULLIF(?, ''), rule),"
                     " score=?, reviewer=COALESCE(NULLIF(?, ''), reviewer),"
-                    " note=?, updated_at=? WHERE fingerprint=?",
+                    " owner=COALESCE(NULLIF(?, ''), owner),"
+                    " note=?, expires_at=COALESCE(NULLIF(?, ''), expires_at),"
+                    " updated_at=? WHERE fingerprint=?",
                     (
                         status, host, parameter, parameter.lower(), location, rule,
-                        int(score), reviewer, note, now, fingerprint,
+                        int(score), reviewer, owner, note, expires_at, now,
+                        fingerprint,
                     ),
                 )
             connection.execute(
@@ -213,7 +334,9 @@ class Ledger:
         *,
         status: str = STATUS_REVIEWED,
         reviewer: str = "",
+        owner: str = "",
         note: str = "",
+        expire: str = "",
     ) -> int:
         """Mark every finding as reviewed. Returns the number of rows written."""
         count = 0
@@ -227,7 +350,9 @@ class Ledger:
                 rule=finding.rule,
                 score=finding.score,
                 reviewer=reviewer,
+                owner=owner,
                 note=note,
+                expire=expire,
             )
             count += 1
         return count
@@ -302,6 +427,49 @@ class Ledger:
             for row in connection.execute("SELECT fingerprint FROM reviews").fetchall()
         }
 
+    def stale(self, *, now: Optional[str] = None) -> List[Review]:
+        """Reviews carrying an expiry that has passed, soonest first."""
+        moment = now or _now()
+        expired = [
+            review
+            for review in self.all_reviews()
+            if review.expires_at and review.expires_at <= moment
+        ]
+        expired.sort(key=lambda review: (review.expires_at, review.fingerprint))
+        return expired
+
+    def expiring_soon(self, days: int = 7, *, now: Optional[str] = None) -> List[Review]:
+        """Reviews expiring within ``days`` (excluding those already stale)."""
+        moment = now or _now()
+        horizon = _epoch_to_ts(_ts_to_epoch(moment) + max(0, days) * 86400)
+        upcoming = [
+            review
+            for review in self.all_reviews()
+            if review.expires_at and moment < review.expires_at <= horizon
+        ]
+        upcoming.sort(key=lambda review: (review.expires_at, review.fingerprint))
+        return upcoming
+
+    def clear_expiry(self, fingerprint: str, *, reviewer: str = "") -> bool:
+        """Make one review permanent again (audited as ``extended``)."""
+        connection = self.connect()
+        try:
+            cursor = connection.execute(
+                "UPDATE reviews SET expires_at = '', updated_at = ?"
+                " WHERE fingerprint = ? AND expires_at != ''",
+                (_now(), fingerprint),
+            )
+            if cursor.rowcount:
+                connection.execute(
+                    "INSERT INTO events(fingerprint, action, status, reviewer, note, at)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (fingerprint, "extended", "no-expiry", reviewer, "", _now()),
+                )
+            connection.commit()
+            return bool(cursor.rowcount)
+        except sqlite3.Error as exc:
+            raise LedgerError(f"cannot write ledger '{self.path}': {exc}") from exc
+
     def notes(self) -> Dict[str, str]:
         """Fingerprint -> note map, for the ``--show-known`` Status column."""
         connection = self.connect()
@@ -326,8 +494,8 @@ class Ledger:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def stats(self) -> Dict[str, object]:
-        """Counts per status plus first/last activity."""
+    def stats(self, *, now: Optional[str] = None) -> Dict[str, object]:
+        """Counts per status, first/last activity, and how many reviews are stale."""
         connection = self.connect()
         by_status = {
             row["status"]: row["count"]
@@ -350,6 +518,14 @@ class Ledger:
                 " ORDER BY reviewer"
             ).fetchall()
         ]
+        moment = now or _now()
+        stale = connection.execute(
+            "SELECT COUNT(*) FROM reviews WHERE expires_at != '' AND expires_at <= ?",
+            (moment,),
+        ).fetchone()[0]
+        with_expiry = connection.execute(
+            "SELECT COUNT(*) FROM reviews WHERE expires_at != ''"
+        ).fetchone()[0]
         return {
             "total": total,
             "by_status": by_status,
@@ -357,6 +533,8 @@ class Ledger:
             "first": first,
             "last": last,
             "reviewers": reviewers,
+            "with_expiry": with_expiry,
+            "stale": stale,
         }
 
     # -- interoperability ------------------------------------------------
@@ -409,7 +587,9 @@ def _row_to_review(row: sqlite3.Row) -> Review:
         rule=row["rule"],
         score=row["score"],
         reviewer=row["reviewer"],
+        owner=row["owner"] if "owner" in row.keys() else "",
         note=row["note"],
+        expires_at=row["expires_at"] if "expires_at" in row.keys() else "",
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )

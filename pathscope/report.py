@@ -339,7 +339,27 @@ def render_sarif(report: Report) -> str:
                 "partialFingerprints": {
                     "pathscope/v1": finding.fingerprint,
                 },
-                "baselineState": "unchanged" if finding.status == "known" else "new",
+                "baselineState": (
+                    "unchanged" if finding.status == "known" else "new"
+                ),
+                **(
+                    {
+                        # A ledger decision is a real suppression: consumers
+                        # such as GitHub code scanning will not re-alert on it.
+                        "suppressions": [
+                            {
+                                "kind": "external",
+                                "status": "accepted",
+                                "justification": (
+                                    "Reviewed and accepted in the PathScope ledger "
+                                    "(fingerprint " + finding.fingerprint + ")."
+                                ),
+                            }
+                        ]
+                    }
+                    if finding.status == "reviewed"
+                    else {}
+                ),
                 "ruleIndex": catalogue.index(finding.rule),
                 "level": SARIF_LEVELS.get(finding.confidence, "note"),
                 "message": {
@@ -374,6 +394,7 @@ def render_sarif(report: Report) -> str:
                     "valueIncluded": report.show_values,
                     "fingerprint": finding.fingerprint,
                     "status": finding.status,
+                    "reviewed": finding.status == "reviewed",
                 },
             }
         )

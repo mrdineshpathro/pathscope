@@ -39,7 +39,10 @@ def _attr(value: object) -> str:
 
 def render_junit(report: Report, suite_name: str = "PathScope") -> str:
     """Return a JUnit XML document describing this run."""
-    counts = report.confidence_counts
+    counts = {"high": 0, "medium": 0, "low": 0}
+    for finding in report.findings:
+        if finding.status != "reviewed":
+            counts[finding.confidence] = counts.get(finding.confidence, 0) + 1
     failures = 0
     cases: List[str] = []
 
@@ -66,12 +69,25 @@ def render_junit(report: Report, suite_name: str = "PathScope") -> str:
                 f'name={_attr(band)}/>'
             )
 
+    skipped = 0
     for finding in report.findings:
         name = f"{finding.host} {finding.location}:{finding.parameter}"
         message = (
             f"score {finding.score}/100, rule {finding.rule}, "
             f"fingerprint {finding.fingerprint}"
         )
+        if finding.status == "reviewed":
+            # CI should not re-alert on a decision a human already made; the
+            # case is kept visible as <skipped> so the audit trail survives.
+            skipped += 1
+            inner = (
+                f"<skipped message={_attr('reviewed in the PathScope ledger')}/>"
+            )
+            cases.append(
+                f'    <testcase classname={_attr(suite_name + ".reviewed")} '
+                f"name={_attr(name)}>{inner}</testcase>"
+            )
+            continue
         inner = (
             f"<failure message={_attr(message)} type={_attr('PathScopeCandidate')}>"
             + xml_escape("\n".join(finding.reasons) or DISCLAIMER)
@@ -92,7 +108,7 @@ def render_junit(report: Report, suite_name: str = "PathScope") -> str:
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<testsuites name={_attr(PROGRAM)}>',
         f'  <testsuite name={_attr(suite_name)} tests="{len(cases)}" '
-        f'failures="{failures}" errors="0" skipped="0" '
+        f'failures="{failures}" errors="0" skipped="{skipped}" '
         f'time="{report.stats.get("total_seconds", 0.0):.3f}">',
         f"    <properties>"
         f'<property name="version" value={_attr(__version__)}/>'
@@ -337,6 +353,88 @@ def _selftest_checks() -> List[tuple]:
             if os.path.exists(path):
                 os.unlink(path)
 
+    def expiry_math_is_sound() -> None:
+        from . import ledger
+
+        stamp = ledger.parse_expiry("24h", now="2026-01-01T00:00:00Z")
+        assert stamp == "2026-01-02T00:00:00Z", stamp
+        assert ledger.parse_expiry("none") == "", "none must mean no expiry"
+        try:
+            ledger.parse_expiry("soon")
+        except ledger.LedgerError:
+            pass
+        else:  # pragma: no cover - regression guard
+            raise AssertionError("a bad expiry spec was accepted")
+
+    def capture_diff_detects_renames() -> None:
+        from . import capturediff
+
+        old = sources.load_url_lines(
+            ["https://a.test/x?file=/a"], sources.SOURCE_URL, "selftest"
+        ).requests
+        new = sources.load_url_lines(
+            ["https://a.test/x?file_id=/b"], sources.SOURCE_URL, "selftest"
+        ).requests
+        diff = capturediff.compare(old, new)
+        assert [c.describe() for c in diff.renamed] == ["file -> file_id"], diff.renamed
+        # unrelated names must not be paired
+        other = capturediff.compare(
+            sources.load_url_lines(["https://a.test/x?q=/a"], sources.SOURCE_URL, "s").requests,
+            sources.load_url_lines(["https://a.test/x?file=/a"], sources.SOURCE_URL, "s").requests,
+        )
+        assert other.renamed == [], other.renamed
+
+    def extraction_is_local() -> None:
+        from . import extractor
+
+        found = extractor.extract_text(
+            'fetch("https://app.test/api?file=/a");', "selftest.js"
+        )
+        assert any(entry.value.endswith("/api?file=/a") for entry in found), found
+
+    def term_packs_reject_regex() -> None:
+        from . import termpacks
+
+        try:
+            termpacks.validate_payload({"terms": ["file.*"]})
+        except termpacks.TermPackError:
+            pass
+        else:  # pragma: no cover - regression guard
+            raise AssertionError("a regular expression was accepted as a term")
+        pack = termpacks.starter_pack("selftest")
+        assert pack.terms, "starter pack has no terms"
+
+    def project_paths_stay_inside() -> None:
+        from . import project
+
+        try:
+            project.validate_payload({"version": 1, "config": "/etc/passwd"}, source="/tmp/x")
+        except project.ProjectError:
+            pass
+        else:  # pragma: no cover - regression guard
+            raise AssertionError("a project file escaped its directory")
+
+    def calibration_uses_the_rules_it_documents() -> None:
+        import tempfile, os
+        from . import calibrate, ledger
+
+        path = tempfile.mktemp(suffix=".db")
+        try:
+            store = ledger.open_ledger(path)
+            for index, score in enumerate([80, 75, 70, 65, 60, 55, 50, 45]):
+                store.record(f"a{index}", status="accepted", score=score)
+            for index, score in enumerate([40, 35, 30, 25, 20, 15, 12, 10]):
+                store.record(f"f{index}", status="false-positive", score=score)
+            result = calibrate.calibrate(store)
+            store.close()
+            assert result.recommended is not None, "no recommendation from clean data"
+            best = result.best()
+            assert best.recall >= calibrate.DEFAULT_MIN_RECALL, best.recall
+            assert best.fp_rate <= calibrate.DEFAULT_MAX_FP_RATE, best.fp_rate
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
     return [
         ("banner strings are exact", banner_exact),
         ("URLs are parsed locally", url_parse),
@@ -354,6 +452,12 @@ def _selftest_checks() -> List[tuple]:
         ("review ledger round-trips", ledger_roundtrip),
         ("streaming is batched and bounded", stream_is_bounded),
         ("run history tracks trends", history_tracks_trends),
+        ("acceptance expiry maths is sound", expiry_math_is_sound),
+        ("capture diffs detect real renames", capture_diff_detects_renames),
+        ("URL extraction is local", extraction_is_local),
+        ("term packs reject regular expressions", term_packs_reject_regex),
+        ("project paths stay inside the project", project_paths_stay_inside),
+        ("calibration obeys its own bounds", calibration_uses_the_rules_it_documents),
     ]
 
 

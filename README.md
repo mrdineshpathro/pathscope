@@ -54,14 +54,24 @@ reviewing for path-traversal risk.**
 23. [Streaming stdin](#streaming-stdin)
 24. [Reproducible bundles](#reproducible-bundles)
 25. [Secret scrubbing](#secret-scrubbing)
-26. [Exit codes](#exit-codes)
-27. [Detection rules](#detection-rules)
-28. [Configuration file](#configuration-file)
-29. [Tests](#tests)
-30. [Project layout](#project-layout)
-31. [Limitations](#limitations)
-32. [FAQ](#faq)
-33. [Authorization and legal](#authorization-and-legal)
+26. [Capture-to-capture diff](#capture-to-capture-diff)
+27. [Offline URL extraction](#offline-url-extraction)
+28. [Value statistics](#value-statistics)
+29. [Rule coverage](#rule-coverage)
+30. [Term packs](#term-packs)
+31. [Preset comparison](#preset-comparison)
+32. [Score calibration](#score-calibration)
+33. [Project files](#project-files)
+34. [Reviewed-aware CI](#reviewed-aware-ci)
+35. [Acceptance expiry](#acceptance-expiry)
+36. [Exit codes](#exit-codes)
+37. [Detection rules](#detection-rules)
+38. [Configuration file](#configuration-file)
+39. [Tests](#tests)
+40. [Project layout](#project-layout)
+41. [Limitations](#limitations)
+42. [FAQ](#faq)
+43. [Authorization and legal](#authorization-and-legal)
 
 ---
 
@@ -306,7 +316,7 @@ Example terminal output (values hidden):
 
 ```console
 $ python3 path_detector.py --url 'https://example.test/view?file=report.pdf'
-PathScope 2.3.0 - passive path-parameter triage
+PathScope 2.4.0 - passive path-parameter triage
 ----------------------------------------------------------------
 GitHub: https://github.com/mrdineshpathro
 Instagram: https://www.instagram.com/mr_dineshpatro
@@ -1021,6 +1031,348 @@ is no flag that makes a bundle contain a credential.
 
 ---
 
+## Capture-to-capture diff
+
+`--baseline` compares *reports*. `--diff-capture` compares **captures**, which
+answers a different question: what changed about the application?
+
+```sh
+pathscope --diff-capture monday.har -i friday.har
+pathscope --diff-capture monday.har -i friday.har --diff-json > diff.json
+```
+
+```
+Endpoints only in the new capture (1)
+  GET https://new.test/api
+
+Endpoints only in the old capture (1)
+  GET https://old.test/api
+
+Renamed parameters (same endpoint, shared name token) (1)
+  GET https://a.test/view: file -> file_id [absolute-path]
+
+New parameters (1)
+  GET https://a.test/list: filter (query)
+
+Removed parameters (1)
+  GET https://a.test/list: sort (query)
+
+Value shape changes (values are never printed) (1)
+  GET https://a.test/doc: absolute-path -> uuid
+```
+
+Two deliberate choices:
+
+* **Renames require evidence.** A pair is called a rename only when the two
+  names share a token (`file` → `file_id`, `doc_path` → `file_path`). Pairing on
+  "the values look similar" produced confident nonsense (`q` → `file`), so
+  `file` → `document` is reported as one removal plus one addition instead.
+* **Shapes, never values.** A changed value is described with the same
+  vocabulary as demotion (`absolute-path`, `uuid`, `traversal`, …).
+
+Exit code is `1` when anything differs, `0` when the captures match, which makes
+it usable as a "did the surface change?" CI check.
+
+---
+
+## Offline URL extraction
+
+`--extract` reads local HTML and JavaScript and pulls out the endpoints it finds
+in `fetch()`, `axios`, `xhr.open`, `$.ajax`, `new URL`, `import()`, `href`,
+`src`, `action` and `formaction`.
+
+```sh
+pathscope --extract dist/app.js --extract index.html
+pathscope --extract app.js --extract-host app.test     # resolve relative paths
+pathscope --extract app.js --extract-all-hosts         # keep third parties
+```
+
+The files are **read, never fetched**. Extraction then hands the strings to the
+normal analysis pipeline, so scoring, formats and exit codes are unchanged.
+
+Origin handling is deliberately conservative, because resolving a relative path
+against the wrong host would invent an endpoint that does not exist:
+
+| Situation | Behaviour |
+|---|---|
+| one host dominates the files | that host is the origin |
+| a single host that is not a known CDN/analytics domain | trusted as the origin |
+| a single host that *looks* third-party (`cdn.`, `fonts.`, …) | **refused**, with a warning |
+| several hosts, no clear winner | **refused**, with a warning |
+| `--extract-host app.test` | used, no guessing |
+| `--extract-all-hosts` | every absolute URL is kept |
+
+When the origin is refused, relative paths are dropped and the warning says how
+to supply the host. `--extract` cannot be combined with `--url`/`-i`; run them
+as separate analyses.
+
+---
+
+## Value statistics
+
+`--value-stats` profiles the corpus without disclosing anything:
+
+```sh
+pathscope -i capture.har --value-stats
+```
+
+```
+Parameters analysed : 412
+Empty values        : 37
+Mean length         : 23.4 chars
+Longest value       : 512 chars
+
+Value shapes
+  text                 214   51.9%
+  absolute-path         71   17.2%
+  uuid                  33    8.0%
+  traversal             12    2.9%
+  ...
+
+Encoding depth (percent layers)
+  0                    388   94.2%
+  1                     19    4.6%
+  2                      5    1.2%
+
+Entropy band
+  low                  201   48.8%
+  medium               167   40.5%
+  high                  44   10.7%
+
+This view contains counts and bands only: 0 values are disclosed.
+```
+
+It exists to answer "is this corpus full of encoded blobs?" before you read a
+single row. Every field is a count or a band; `disclosed_values` is always `0`,
+and the test suite asserts that no value from the input can appear in the
+output.
+
+---
+
+## Rule coverage
+
+`--rule-coverage` compares the rule book with the rules that actually fired:
+
+```sh
+pathscope -i capture.har --rule-coverage
+```
+
+It lists rules that fired (with their weights), rules that stayed **silent**,
+rules with weight `0` (present but unable to move a score), disabled rules, and
+rule ids that appear in findings but not in the book.
+
+The wording matters and is printed with the report:
+
+> A silent rule is not a dead rule: it may simply be the rule that stayed quiet
+> on this capture. Review against several corpora before pruning.
+
+Negative-weight rules are labelled as demotions, not as inert — they lower
+scores when they match, which is a job.
+
+---
+
+## Term packs
+
+A term pack is a project's custom path terms on their own, so they can be
+committed and shared instead of living inside somebody's personal config.
+
+```sh
+pathscope --init-terms acme.json      # write a valid starter pack
+pathscope --list-terms acme.json      # validate and summarise
+pathscope -i capture.har --terms acme.json
+```
+
+```json
+{
+  "pack": "acme-api",
+  "version": 1,
+  "description": "Literal path-like parameter names for the document service.",
+  "terms": ["attachment", "document", "receipt", "scan"],
+  "ignore": ["utm_source", "utm_medium"]
+}
+```
+
+Packs are **strict**, on purpose:
+
+| Rejected | Why |
+|---|---|
+| `"file.*"`, `"/etc/passwd"` | terms are literals; no regex, no paths |
+| duplicate terms | a shared file should not depend on which copy wins |
+| unknown keys (`"include"`, `"rules"`) | a pack cannot pull in other files |
+| wrong `version` | the format is versioned so it can change safely |
+| over 200 terms or 256 KB | keeps scoring bounded and explained |
+
+Merge order is deterministic (config terms first, then packs in command-line
+order, first occurrence wins), so the scoring trace is identical on every
+machine that uses the same packs.
+
+---
+
+## Preset comparison
+
+`--compare-presets` shows how the three postures classify the **same** scored
+candidates:
+
+```sh
+pathscope -i capture.har --min-score 0 --compare-presets
+```
+
+```
+  preset       threshold  reports   share
+  minimal             50        1   33.3%
+  balanced            25        2   66.7%
+  noisy               10        3  100.0%
+
+  score  minimal  balance  noisy    candidate
+     71  yes      yes      yes      a.test query:file
+     47  -        yes      yes      a.test query:download
+     22  -        -        yes      a.test query:image
+
+minimal reports 1, balanced 2, noisy 3; 2 candidate(s) are shown by a looser
+threshold than minimal.
+Choosing a preset changes what is shown, never what is scored; the underlying
+evidence is identical.
+```
+
+Use it to pick a threshold from evidence instead of taste. Run with
+`--min-score 0` so every scored candidate is visible; otherwise the preset
+thresholds filter the table itself.
+
+---
+
+## Score calibration
+
+Once the ledger holds real decisions, it is a small test set. `--calibrate`
+turns it into a threshold recommendation.
+
+```sh
+pathscope --ledger reviews.db --ledger-scores    # distribution by label
+pathscope --ledger reviews.db --calibrate        # threshold recommendation
+```
+
+```
+Accepted reviews      : 10
+False-positive reviews: 10
+
+  threshold  reported  recall  fp-rate
+         40        13    100%      10%
+         45        12    100%       0%  <- recommended
+         50        10     83%       0%
+
+Recommended --min-score 45: highest threshold keeping recall >= 90% with a
+false-positive rate <= 20%.
+  At that threshold the ledger would report 12 of 20 reviewed candidate(s):
+  12/12 accepted, 0/10 false-positive.
+```
+
+The rule is stated in the output so the number is auditable:
+
+1. discard thresholds that would hide more than 10% of accepted candidates,
+2. among the rest pick the highest with a false-positive rate at or below 20%,
+3. if none qualifies, pick the lowest false-positive rate and say so.
+
+With fewer than **8** labelled reviews nothing is recommended — a threshold
+derived from four decisions is a guess wearing a lab coat. Rows imported from a
+2.1 ledger carry no score and are excluded with a note.
+
+---
+
+## Project files
+
+Drop a `.pathscope/project.json` in a repository and stop repeating flags:
+
+```json
+{
+  "project": "acme-api",
+  "version": 1,
+  "description": "Shared PathScope settings for this repository.",
+  "config": "pathscope.json",
+  "policy": "policy.json",
+  "terms": ["terms/paths.json", "terms/vendor.json"],
+  "ledger": "reviews.db"
+}
+```
+
+```sh
+pathscope --init-project .     # write a starter file
+pathscope --show-project       # what was found and what it supplies
+pathscope --no-project         # ignore it for this run
+```
+
+Discovery walks **up** from the working directory to the first project file, so
+running from `src/api/` uses the repository's settings. Paths inside the file
+are resolved relative to the project directory and must stay inside it: an
+absolute path or a `../..` escape is an error, not a warning.
+
+Precedence is simple and one-directional:
+
+```
+command-line flag  >  project file  >  config file  >  preset default
+```
+
+`--show-project` prints exactly which keys the project supplied and which were
+overridden by the command line. Missing referenced files are reported and
+ignored, so a fresh clone still runs.
+
+---
+
+## Reviewed-aware CI
+
+The ledger is also the place where "we looked at this and decided" lives. Every
+machine-readable output understands that decision:
+
+| Output | What a reviewed finding becomes |
+|---|---|
+| SARIF | a result with `suppressions: [{kind: external, status: accepted}]`, so GitHub code scanning stops re-alerting |
+| JUnit | `<skipped message="reviewed in the PathScope ledger"/>`, counted in the `skipped` attribute, not `failures` |
+| `--policy` | excluded from the gate (a human already decided) |
+| text/JSON/CSV | `status: "reviewed"` |
+
+If you *do* want the gate to keep failing on reviewed findings:
+
+```sh
+pathscope -i capture.har --ledger reviews.db --policy policy.json --policy-include-reviewed
+# or, permanently:
+{"max_total": 0, "fail_on_reviewed": true}
+```
+
+`--policy-include-reviewed` also stops the ledger from hiding those rows, so
+the policy sees what it is being asked to judge.
+
+---
+
+## Acceptance expiry
+
+An acceptance with no expiry quietly becomes permanent. `--ledger-expire` puts
+a deadline on the decision itself:
+
+```sh
+pathscope -i capture.har --ledger reviews.db --ledger-mark-all \
+          --ledger-status accepted --ledger-expire 30d
+pathscope --ledger reviews.db --ledger-stale      # what has expired
+pathscope --ledger reviews.db --ledger-refresh    # clear expiry (audited)
+```
+
+| Spec | Meaning |
+|---|---|
+| `30d`, `12h`, `90m`, `2w`, `45s` | expires that long after the review is written |
+| `none` | never expires (the default, and explicit) |
+
+Expired reviews **keep hiding their candidates** until you deal with them — the
+point is to be reminded, not to have the finding reappear silently. Every
+review also records an `owner` (from `--reviewer`), so a stale acceptance has a
+name attached.
+
+`--ledger-refresh` clears the expiry on stale rows and writes an `extended`
+event to the audit trail; nothing is deleted, so the history of "we kept
+accepting this" survives.
+
+Ledgers written by 2.2/2.3 are migrated in place on first open: the new
+`owner` and `expires_at` columns are added with neutral defaults, and the
+schema version is bumped to 2.
+
+---
+
 ## Exit codes
 
 | Code | Meaning |
@@ -1143,6 +1495,15 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
                          [--scrub | --no-scrub] [--bundle FILE]
                          [--inspect-bundle FILE]
                          [--stream] [--stream-batch N] [--stream-json]
+                         [--diff-capture FILE] [--diff-json]
+                         [--extract FILE] [--extract-host HOST]
+                         [--extract-all-hosts]
+                         [--value-stats] [--rule-coverage]
+                         [--terms FILE] [--init-terms FILE] [--list-terms FILE]
+                         [--compare-presets] [--calibrate] [--ledger-scores]
+                         [--ledger-expire DURATION] [--ledger-stale]
+                         [--ledger-refresh] [--policy-include-reviewed]
+                         [--show-project] [--init-project DIR] [--no-project]
 ```
 
 | Option | Description |
@@ -1213,6 +1574,26 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
 | `--stream` | Read line-oriented input from stdin with bounded memory. |
 | `--stream-batch N` | Analyse and report every N streamed requests (default 200). |
 | `--stream-json` | With `--stream`, emit one JSON object per batch. |
+| `--diff-capture FILE` | Compare `-i` captures against an earlier one; exit 1 when they differ. |
+| `--diff-json` | With `--diff-capture`, emit JSON instead of text. |
+| `--extract FILE` | Extract endpoints from a local HTML/JS file and analyse them; repeatable. |
+| `--extract-host HOST` | Resolve relative URLs from `--extract` against this host. |
+| `--extract-all-hosts` | Keep endpoints on every host found in `--extract` files. |
+| `--value-stats` | Length/encoding/entropy profile of values; no value is shown. |
+| `--rule-coverage` | Which rules fired, stayed silent, are disabled or weigh zero. |
+| `--terms FILE` | Load custom literal terms from a term pack; repeatable. |
+| `--init-terms FILE` | Write a validated starter term pack and exit. |
+| `--list-terms FILE` | Validate term pack(s) and print a summary, then exit. |
+| `--compare-presets` | How minimal/balanced/noisy classify the same candidates. |
+| `--calibrate` | Recommend `--min-score` from accepted vs false-positive reviews. |
+| `--ledger-scores` | Score distribution of ledger reviews, by label. |
+| `--ledger-expire DURATION` | Expiry for reviews written this run (`30d`, `12h`, `none`). |
+| `--ledger-stale` | List expired reviews and exit. |
+| `--ledger-refresh` | Clear the expiry on stale reviews (audited) and exit. |
+| `--policy-include-reviewed` | Let `--policy` fail on findings already reviewed. |
+| `--show-project` | Show the discovered project file and what it supplies, then exit. |
+| `--init-project DIR` | Write `DIR/.pathscope/project.json` and exit. |
+| `--no-project` | Ignore any `.pathscope/project.json` above the working directory. |
 | `-q, --quiet` | Suppress warnings and the stderr summary. |
 | `--no-color` | Disable colour on terminals. |
 | `--no-banner` | Suppress the startup banner. |
@@ -1273,7 +1654,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/test_path_detector.py
 ```
 
-414 tests cover exactly the behaviours this tool promises:
+514 tests cover exactly the behaviours this tool promises:
 
 | Area | What is asserted |
 |---|---|
@@ -1308,6 +1689,16 @@ python3 tests/test_path_detector.py
 | Bundles | layout, scrubbing, byte reproducibility, manifest roundtrip, bad zip |
 | Scrub | vendor prefixes, high-entropy values, name hints, stable markers, `--no-scrub` |
 | Packaging | `install.sh` POSIX-ness, dry run, unknown option, Dockerfile, `--doctor` |
+| Acceptance expiry | unit parsing, stale/upcoming, refresh audit, v1→v2 migration in place |
+| Capture diff | renames vs unrelated names, shape/location changes, JSON, exit codes |
+| Extraction | fetch/axios/xhr/attributes, origin inference, CDN refusal, no-network |
+| Value stats | buckets, encoding depth, zero disclosure in output |
+| Rule coverage | fired/silent partition, disabled, inert vs demotion, unknown rules |
+| Term packs | regex and duplicate rejection, merge order, CLI round trip |
+| Preset comparison | thresholds, per-score classification, monotonic counts |
+| Calibration | recall/fp bounds, thin-evidence guard, scoreless rows excluded |
+| Project files | upward discovery, containment, precedence, `--no-project` |
+| Reviewed CI | SARIF suppressions, JUnit `<skipped>`, policy include/exclude |
 
 ---
 
@@ -1344,12 +1735,18 @@ pathscope/
 │   ├── stream.py               # bounded-memory stdin analysis (--stream)
 │   ├── bundle.py               # reproducible, scrubbed support bundles
 │   ├── scrub.py                # credential-shaped value redaction
+│   ├── capturediff.py          # capture-to-capture structural diff
+│   ├── extractor.py            # offline URL extraction from HTML/JS
+│   ├── termpacks.py            # shareable literal term packs
+│   ├── calibrate.py            # ledger-driven score calibration
+│   ├── project.py              # .pathscope/project.json discovery
 │   └── __main__.py             # enables `python3 -m pathscope`
 ├── tests/
 │   ├── test_path_detector.py   # core suite (offline)
 │   ├── test_features.py        # end-to-end feature suite
 │   ├── test_features_v22.py    # 2.2 regression suite
-│   └── test_features_v23.py    # 2.3 feature suite (one class per feature)
+│   ├── test_features_v23.py    # 2.3 feature suite (one class per feature)
+│   └── test_features_v24.py    # 2.4 feature suite (one class per feature)
 ├── install.sh                  # POSIX one-command installer
 ├── install.cmd                 # Windows installer
 ├── Dockerfile                  # slim, unprivileged, --self-test healthcheck

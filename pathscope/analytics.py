@@ -296,3 +296,314 @@ __all__ = [
     "inventory",
     "percentile",
 ]
+
+
+# ---------------------------------------------------------------------------
+# 2.4: value statistics without disclosure
+# ---------------------------------------------------------------------------
+@dataclass
+class ValueStats:
+    """A profile of parameter values that never contains a value.
+
+    Every field is a count or a band. The distributions exist so an operator
+    can see "most of these are long encoded blobs" without the report
+    containing a single secret or path.
+    """
+
+    parameters: int = 0
+    empty: int = 0
+    #: label -> count, from :func:`pathscope.valueshape.shape_label`.
+    shapes: Dict[str, int] = field(default_factory=dict)
+    #: length bucket -> count ("0", "1-8", "9-24", "25-64", "65-256", "257+").
+    lengths: Dict[str, int] = field(default_factory=dict)
+    #: encoding depth (0 = plain) -> count.
+    encodings: Dict[int, int] = field(default_factory=dict)
+    #: number of values containing "..", "/", "\" and "?" respectively.
+    separators: Dict[str, int] = field(default_factory=dict)
+    #: entropy band -> count ("low" < 3.0, "medium" 3.0-3.8, "high" > 3.8).
+    entropy: Dict[str, int] = field(default_factory=dict)
+    longest: int = 0
+    mean_length: float = 0.0
+    #: Parameters whose values are all empty.
+    always_empty: List[str] = field(default_factory=list)
+
+    @property
+    def disclosed_values(self) -> int:
+        """Always zero: this view never carries a value."""
+        return 0
+
+    def as_dict(self) -> Dict[str, object]:
+        return {
+            "parameters": self.parameters,
+            "empty": self.empty,
+            "shapes": dict(self.shapes),
+            "lengths": dict(self.lengths),
+            "encodings": {str(key): value for key, value in self.encodings.items()},
+            "separators": dict(self.separators),
+            "entropy": dict(self.entropy),
+            "longest": self.longest,
+            "mean_length": round(self.mean_length, 1),
+            "always_empty": list(self.always_empty),
+            "disclosed_values": 0,
+        }
+
+
+def _length_bucket(length: int) -> str:
+    if length == 0:
+        return "0"
+    if length <= 8:
+        return "1-8"
+    if length <= 24:
+        return "9-24"
+    if length <= 64:
+        return "25-64"
+    if length <= 256:
+        return "65-256"
+    return "257+"
+
+
+def _entropy_band(text: str) -> str:
+    """Entropy band, using the same maths as secret scrubbing."""
+    from .scrub import shannon_entropy
+
+    score = shannon_entropy(text)
+    if score < 3.0:
+        return "low"
+    if score <= 3.8:
+        return "medium"
+    return "high"
+
+
+def _encode_depth(text: str) -> int:
+    """How many percent-escape layers the value carries (0 when plain)."""
+    depth = 0
+    probe = text
+    while depth < 5 and "%" in probe:
+        try:
+            from urllib.parse import unquote
+
+            decoded = unquote(probe)
+        except Exception:  # pragma: no cover - defensive
+            break
+        if decoded == probe:
+            break
+        probe = decoded
+        depth += 1
+    return depth
+
+
+def value_stats(requests: Sequence) -> ValueStats:
+    """Profile the *shape* of every parameter value across a corpus.
+
+    Reads values only to classify them; nothing is stored on the result, and
+    :attr:`ValueStats.disclosed_values` is always zero.
+    """
+    from .valueshape import shape_label
+
+    stats = ValueStats()
+    lengths: List[int] = []
+    per_parameter: Dict[str, List[str]] = {}
+
+    for request in requests:
+        for parameter in getattr(request, "parameters", ()):
+            stats.parameters += 1
+            value = parameter.value or ""
+            length = len(value)
+            lengths.append(length)
+            bucket = _length_bucket(length)
+            stats.lengths[bucket] = stats.lengths.get(bucket, 0) + 1
+            if not value.strip():
+                stats.empty += 1
+            label = shape_label(value)
+            stats.shapes[label] = stats.shapes.get(label, 0) + 1
+            if value:
+                depth = _encode_depth(value)
+                stats.encodings[depth] = stats.encodings.get(depth, 0) + 1
+                if ".." in value:
+                    stats.separators["dotdot"] = stats.separators.get("dotdot", 0) + 1
+                if "/" in value:
+                    stats.separators["slash"] = stats.separators.get("slash", 0) + 1
+                if "\\" in value:
+                    stats.separators["backslash"] = stats.separators.get("backslash", 0) + 1
+                if "?" in value:
+                    stats.separators["question"] = stats.separators.get("question", 0) + 1
+                band = _entropy_band(value)
+                stats.entropy[band] = stats.entropy.get(band, 0) + 1
+            key = canonical_name(parameter.name)
+            per_parameter.setdefault(key, []).append(value)
+
+    if lengths:
+        stats.longest = max(lengths)
+        stats.mean_length = sum(lengths) / len(lengths)
+    stats.always_empty = sorted(
+        name for name, values in per_parameter.items()
+        if values and all(not value.strip() for value in values)
+    )[:50]
+    return stats
+
+
+def render_value_stats(stats: ValueStats) -> str:
+    """Text view of :func:`value_stats`."""
+    lines = ["PathScope value statistics (no values are shown)", "=" * 84]
+    lines.append(f"Parameters analysed : {stats.parameters}")
+    lines.append(f"Empty values        : {stats.empty}")
+    lines.append(f"Mean length         : {stats.mean_length:.1f} chars")
+    lines.append(f"Longest value       : {stats.longest} chars")
+
+    def table(title: str, mapping: Dict[object, int], order: Optional[Sequence] = None) -> None:
+        if not mapping:
+            return
+        lines.append("")
+        lines.append(title)
+        keys = list(order) if order else sorted(mapping, key=str)
+        for key in keys:
+            if key not in mapping:
+                continue
+            count = mapping[key]
+            share = (count / stats.parameters * 100) if stats.parameters else 0
+            lines.append(f"  {str(key):<16} {count:>6}  {share:5.1f}%")
+
+    table("Value shapes", stats.shapes)
+    table(
+        "Length buckets",
+        stats.lengths,
+        order=("0", "1-8", "9-24", "25-64", "65-256", "257+"),
+    )
+    table("Encoding depth (percent layers)", stats.encodings, order=(0, 1, 2, 3, 4))
+    table("Separators present", stats.separators)
+    table("Entropy band", stats.entropy, order=("low", "medium", "high"))
+    if stats.always_empty:
+        lines.append("")
+        lines.append("Parameters that are always empty")
+        for name in stats.always_empty[:20]:
+            lines.append(f"  {name}")
+    lines.append("")
+    lines.append(
+        "This view contains counts and bands only: 0 values are disclosed."
+    )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 2.4: rule coverage
+# ---------------------------------------------------------------------------
+@dataclass
+class RuleCoverage:
+    """Which rules fired, which never did, and what that implies."""
+
+    #: rule id -> number of findings it is the primary rule for.
+    fired: Dict[str, int] = field(default_factory=dict)
+    #: rule id -> number of findings it appears in (as any contributing rule).
+    contributed: Dict[str, int] = field(default_factory=dict)
+    #: Rules in the book that never contributed to any finding.
+    silent: List[str] = field(default_factory=list)
+    #: Rules in the book that are disabled for this run.
+    disabled: List[str] = field(default_factory=list)
+    #: Rules that are enabled but carry weight 0, so they cannot change a score.
+    inert: List[str] = field(default_factory=list)
+    #: Rule ids seen in findings that are not in the book (custom/legacy).
+    unknown: List[str] = field(default_factory=list)
+    #: rule id -> effective weight.
+    weights: Dict[str, int] = field(default_factory=dict)
+    #: Rules whose weight is 0: present but unable to affect a score.
+    zero_weight: List[str] = field(default_factory=list)
+
+    @property
+    def active(self) -> int:
+        return len([rule for rule in self.weights if rule not in self.silent])
+
+    def as_dict(self) -> Dict[str, object]:
+        return {
+            "fired": dict(self.fired),
+            "contributed": dict(self.contributed),
+            "silent": list(self.silent),
+            "disabled": list(self.disabled),
+            "unknown": list(self.unknown),
+            "zero_weight": list(self.zero_weight),
+            "inert": list(self.zero_weight),
+            "weights": dict(self.weights),
+        }
+
+
+def rule_coverage(report: Report, book=None) -> RuleCoverage:
+    """Compare the rule book with the rules that actually produced findings.
+
+    "Silent" is deliberately *not* called "dead": a rule that does not fire on
+    today's capture may be exactly the rule doing its job. The report exists so
+    a rule book can be reviewed with evidence, and ``--rule-coverage`` says as
+    much in its footer.
+    """
+    from .rules import DEFAULT_BOOK
+
+    book = book or DEFAULT_BOOK
+    coverage = RuleCoverage(
+        weights=dict(book.as_dict()),
+        disabled=sorted(book.disabled),
+    )
+    for finding in report.findings:
+        coverage.fired[finding.rule] = coverage.fired.get(finding.rule, 0) + 1
+        for rule in set(finding.rules or (finding.rule,)):
+            coverage.contributed[rule] = coverage.contributed.get(rule, 0) + 1
+    known = set(coverage.weights)
+    coverage.silent = sorted(rule for rule in known if rule not in coverage.contributed)
+    # Weight 0 means "cannot move a score". Negative weights are demotions and
+    # are perfectly functional, so they are not inert.
+    coverage.zero_weight = sorted(
+        rule for rule in known
+        if coverage.weights.get(rule, 0) == 0 and rule not in coverage.disabled
+    )
+    coverage.unknown = sorted(set(coverage.contributed) - known)
+    return coverage
+
+
+def render_rule_coverage(coverage: RuleCoverage) -> str:
+    """Text view of :func:`rule_coverage`."""
+    total_book = len(coverage.weights)
+    lines = ["PathScope rule coverage", "=" * 84]
+    lines.append(f"Rules in the book   : {total_book}")
+    lines.append(f"Rules that fired    : {len(coverage.contributed)}")
+    lines.append(f"Rules silent here   : {len(coverage.silent)}")
+    if coverage.disabled:
+        lines.append(f"Disabled this run   : {', '.join(coverage.disabled)}")
+
+    lines.append("")
+    lines.append("Fired (primary rule -> findings)")
+    if not coverage.fired:
+        lines.append("  none")
+    for rule in sorted(coverage.fired, key=lambda name: (-coverage.fired[name], name)):
+        lines.append(
+            f"  {rule:<28} {coverage.fired[rule]:>4}  "
+            f"(weight {coverage.weights.get(rule, '?')})"
+        )
+
+    if coverage.silent:
+        lines.append("")
+        lines.append("Silent rules (did not contribute on this input)")
+        for rule in coverage.silent:
+            weight = coverage.weights.get(rule, 0)
+            if rule in coverage.zero_weight:
+                note = "  [weight 0: cannot affect a score]"
+            elif weight < 0:
+                note = "  (demotion: lowers scores when it matches)"
+            else:
+                note = ""
+            lines.append(f"  {rule:<28} weight {weight}{note}")
+
+    if coverage.unknown:
+        lines.append("")
+        lines.append("Rules in findings but not in the book (custom or removed?)")
+        for rule in coverage.unknown:
+            lines.append(f"  {rule}")
+
+    if coverage.zero_weight:
+        lines.append("")
+        lines.append(
+            "Zero-weight rules cannot change any score; set a weight or disable them."
+        )
+
+    lines.append("")
+    lines.append(
+        "A silent rule is not a dead rule: it may simply be the rule that stayed"
+    )
+    lines.append("quiet on this capture. Review against several corpora before pruning.")
+    return "\n".join(lines)

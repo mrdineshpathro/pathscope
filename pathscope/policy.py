@@ -37,6 +37,7 @@ POLICY_KEYS = (
     "max_total",
     "min_score",
     "fail_on_known",
+    "fail_on_reviewed",
     "ignore_rules",
     "ignore_hosts",
     "description",
@@ -59,6 +60,9 @@ class Policy:
     max_total: Optional[int] = None
     min_score: int = 0
     fail_on_known: bool = False
+    #: When true, findings already decided in the review ledger still count
+    #: toward the gate. Off by default: reviewed triage should stop alerting.
+    fail_on_reviewed: bool = False
     ignore_rules: Sequence[str] = ()
     ignore_hosts: Sequence[str] = ()
     description: str = ""
@@ -93,6 +97,10 @@ class Policy:
             if not isinstance(payload["fail_on_known"], bool):
                 raise PolicyError("'fail_on_known' must be true or false")
             policy.fail_on_known = payload["fail_on_known"]
+        if "fail_on_reviewed" in payload:
+            if not isinstance(payload["fail_on_reviewed"], bool):
+                raise PolicyError("'fail_on_reviewed' must be true or false")
+            policy.fail_on_reviewed = payload["fail_on_reviewed"]
         for key in ("ignore_rules", "ignore_hosts"):
             if key in payload:
                 value = payload[key]
@@ -163,6 +171,10 @@ def _eligible(finding: Finding, policy: Policy) -> bool:
         return False
     if finding.status == "known" and not policy.fail_on_known:
         return False
+    # A ledger decision is a human saying "stop showing me this". It should stop
+    # the gate too, unless the policy explicitly asks to keep failing on it.
+    if finding.status == "reviewed" and not policy.fail_on_reviewed:
+        return False
     return True
 
 
@@ -172,7 +184,11 @@ def evaluate(report: Report, policy: Policy) -> PolicyResult:
     ignored = 0
     for finding in report.findings:
         if not _eligible(finding, policy):
-            if finding.status != "known" and policy.min_score and finding.score < policy.min_score:
+            if (
+                finding.status not in ("known", "reviewed")
+                and policy.min_score
+                and finding.score < policy.min_score
+            ):
                 ignored += 1
             continue
         counts[finding.confidence] = counts.get(finding.confidence, 0) + 1

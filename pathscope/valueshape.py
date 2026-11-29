@@ -46,6 +46,8 @@ IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 #: Bracket-less IPv6 literal, only when it contains at least two colons.
 IPV6_RE = re.compile(r"^[0-9a-f:]{4,45}$", re.IGNORECASE)
 NUMBER_RE = re.compile(r"^-?\d{1,20}(?:\.\d{1,10})?$")
+#: Drive-letter or UNC paths (the letter/path shape only, never the value).
+WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")
 HEX_RE = re.compile(r"^0x[0-9a-f]{1,16}$", re.IGNORECASE)
 
 #: Short, common enum-like tokens that never name a file on their own.
@@ -193,3 +195,50 @@ __all__ = [
     "demotions",
     "describe_shapes",
 ]
+
+
+#: Path-ish shapes are not demotions, but a capture diff wants to name them.
+_PATH_SHAPE_ORDER = (
+    ("traversal", lambda text: ".." in text.replace("\\", "/").split("/")),
+    ("absolute-path", lambda text: text.startswith("/")),
+    ("windows-path", lambda text: bool(WIN_PATH_RE.match(text))),
+    ("path-like", lambda text: "\\" in text or ("/" in text and len(text) > 3)),
+)
+
+
+def shape_label(value: str) -> str:
+    """A short, **value-free** label describing a value's shape.
+
+    Used where a report must say "the shape changed" without echoing the value:
+    capture diffs, value statistics and calibration summaries.
+
+    Returns one of ``empty``, ``jwt``, ``uuid``, ``hash``, ``email``, ``ip``,
+    ``enum``, ``number``, ``boolean``, ``base64``, ``traversal``,
+    ``absolute-path``, ``windows-path``, ``path-like`` or ``text``.
+    """
+    text = (value or "").strip()
+    if not text:
+        return "empty"
+    demotion = classify(text)
+    if demotion is not None:
+        rule = demotion[0]
+        return {
+            RULE_JWT: "jwt",
+            RULE_UUID: "uuid",
+            RULE_HASH: "hash",
+            RULE_EMAIL: "email",
+            RULE_IP: "ip",
+            RULE_BASE64: "base64",
+            RULE_SCALAR: "scalar",
+        }.get(rule, "text")
+    lowered = text.lower()
+    if lowered in ("true", "false", "null", "none", "0", "1"):
+        return "boolean"
+    for label, check in _PATH_SHAPE_ORDER:
+        try:
+            if check(text):
+                return label
+        except Exception:  # pragma: no cover - defensive
+            continue
+    return "text"
+

@@ -33,6 +33,8 @@ from .presets import (
     describe_presets,
     resolve_preset,
 )
+from . import presets as presets_module
+from dataclasses import replace
 from .naming import describe_languages, parse_languages
 from . import ci as ci_module
 from .config import Config, ConfigError, describe_schema, load_config, merge_ignore
@@ -79,6 +81,11 @@ from . import scrub as scrub_module
 from . import bundle as bundle_module
 from . import stream as stream_module
 from . import tui as tui_module
+from . import capturediff as capturediff_module
+from . import calibrate as calibrate_module
+from . import extractor as extractor_module
+from . import project as project_module
+from . import termpacks as termpacks_module
 from .sources import (
     INPUT_FORMAT_AUTO,
     INPUT_FORMATS,
@@ -554,6 +561,115 @@ def build_parser() -> argparse.ArgumentParser:
         "--stream-json",
         action="store_true",
         help="with --stream, emit one JSON object per batch instead of text",
+    )
+
+    project_group = parser.add_argument_group("project and workflow")
+    project_group.add_argument(
+        "--diff-capture",
+        metavar="FILE",
+        help="compare -i/--input against an earlier capture and show what changed",
+    )
+    project_group.add_argument(
+        "--diff-json",
+        action="store_true",
+        help="with --diff-capture, emit the diff as JSON instead of text",
+    )
+    project_group.add_argument(
+        "--extract",
+        metavar="FILE",
+        action="append",
+        default=[],
+        help="extract endpoint strings from a local HTML/JS file and analyse them "
+             "(repeatable; nothing is fetched)",
+    )
+    project_group.add_argument(
+        "--extract-host",
+        metavar="HOST",
+        help="resolve relative URLs in --extract files against this host",
+    )
+    project_group.add_argument(
+        "--extract-all-hosts",
+        action="store_true",
+        help="keep endpoints on every host found in --extract files (default: own origin)",
+    )
+    project_group.add_argument(
+        "--value-stats",
+        action="store_true",
+        help="profile value lengths/encoding/entropy without printing any value",
+    )
+    project_group.add_argument(
+        "--rule-coverage",
+        action="store_true",
+        help="show which rules fired and which stayed silent on this input",
+    )
+    project_group.add_argument(
+        "--terms",
+        metavar="FILE",
+        action="append",
+        default=[],
+        help="load extra literal terms from a term pack (repeatable)",
+    )
+    project_group.add_argument(
+        "--init-terms",
+        metavar="FILE",
+        help="write a starter term pack and exit",
+    )
+    project_group.add_argument(
+        "--list-terms",
+        metavar="FILE",
+        action="append",
+        default=[],
+        help="validate term pack(s) and print a summary, then exit",
+    )
+    project_group.add_argument(
+        "--compare-presets",
+        action="store_true",
+        help="show how minimal/balanced/noisy classify the same candidates",
+    )
+    project_group.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="recommend a --min-score from accepted vs false-positive ledger reviews",
+    )
+    project_group.add_argument(
+        "--ledger-scores",
+        action="store_true",
+        help="print the score distribution of the ledger reviews and exit",
+    )
+    project_group.add_argument(
+        "--ledger-expire",
+        metavar="DURATION",
+        help="expiry for reviews written this run (30d/12h/2w, or 'none')",
+    )
+    project_group.add_argument(
+        "--ledger-stale",
+        action="store_true",
+        help="list expired reviews and exit (nothing is changed)",
+    )
+    project_group.add_argument(
+        "--ledger-refresh",
+        action="store_true",
+        help="clear the expiry on every stale review (audited) and exit",
+    )
+    project_group.add_argument(
+        "--policy-include-reviewed",
+        action="store_true",
+        help="let --policy fail on findings already reviewed in the ledger",
+    )
+    project_group.add_argument(
+        "--show-project",
+        action="store_true",
+        help="show the discovered .pathscope/project.json and what it supplies, then exit",
+    )
+    project_group.add_argument(
+        "--init-project",
+        metavar="DIR",
+        help="write DIR/.pathscope/project.json and exit",
+    )
+    project_group.add_argument(
+        "--no-project",
+        action="store_true",
+        help="ignore any .pathscope/project.json above the working directory",
     )
     return parser
 
@@ -1054,11 +1170,59 @@ def run(
         or args.import_ledger
     ):
         return _handle_ledger_admin(args, stdout, stderr)
+    if args.init_terms:
+        return _handle_init_terms(args, stderr)
+    if args.list_terms:
+        return _handle_list_terms(args, stdout, stderr)
+    if args.init_project:
+        return _handle_init_project(args, stderr)
+    if args.show_project:
+        return _handle_show_project(args, stdout, stderr)
+    if args.ledger_stale or args.ledger_refresh:
+        return _handle_ledger_expiry(args, stdout, stderr)
+    if args.ledger_scores:
+        return _handle_ledger_scores(args, stdout, stderr)
+    if args.calibrate:
+        return _handle_calibrate(args, stdout, stderr)
+
+    # -- 2.4 project discovery (command-line values always win) ------------
+    try:
+        project = project_module.discover(enabled=not args.no_project)
+    except project_module.ProjectError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    if project is not None:
+        supplied = _apply_project(args, project)
+        if not quiet and supplied:
+            print(
+                f"pathscope: using {project.path} ({', '.join(supplied)})",
+                file=stderr,
+            )
+        for missing in project.missing_files():
+            print(
+                f"warning: project references a missing file: {missing}",
+                file=stderr,
+            )
 
     config, error = _apply_preset_and_config(args)
     if error:
         print(f"error: {error}", file=stderr)
         return EXIT_USAGE
+
+    # -- 2.4 term packs merge into the effective term list -----------------
+    if args.terms:
+        try:
+            packs = termpacks_module.load_packs(args.terms)
+            merged_terms, merged_ignore = termpacks_module.merge_terms(
+                config.merged_terms(), packs
+            )
+        except termpacks_module.TermPackError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        config.name_terms = merged_terms
+        config.ignore_params = list(
+            dict.fromkeys(list(config.ignore_params) + merged_ignore)
+        )
 
     if not 0 <= config.min_score <= 100:
         parser.error("--min-score must be between 0 and 100")
@@ -1170,8 +1334,14 @@ def run(
             return EXIT_USAGE
         return EXIT_OK
 
+    if args.diff_capture:
+        return _run_capture_diff(args, stdout, stderr)
+
     if args.stream:
         return _run_stream(args, options, stdout, stderr, stdin_text)
+
+    if args.extract:
+        return _run_extract(args, options, stdout, stderr)
 
     needs_stdin = "-" in args.input
     if stdin_text is None and needs_stdin:
@@ -1233,9 +1403,28 @@ def run(
                 print(f"error: {exc}", file=stderr)
                 return EXIT_USAGE
         hidden = 0
+        # Mark ledger decisions on the findings first: SARIF suppressions, JUnit
+        # <skipped> and the policy gate all key off finding.status, so every
+        # output stays consistent with what the ledger says.
+        if ledger_store is not None:
+            reviewed_now = _mark_reviewed_status(report_data, ledger_store)
+            if reviewed_now and not quiet:
+                print(
+                    f"pathscope: {reviewed_now} finding(s) already reviewed in "
+                    f"{args.ledger}",
+                    file=stderr,
+                )
         # The TUI shows reviewed rows *marked* rather than hiding them, so the
-        # reviewer can see and undo a previous decision.
-        if ledger_store is not None and not args.show_known and not args.tui:
+        # reviewer can see and undo a previous decision. The same applies when
+        # the policy is explicitly asked to fail on reviewed findings: hiding
+        # them first would make --policy-include-reviewed a no-op.
+        keep_reviewed_visible = (
+            args.tui
+            or args.policy_include_reviewed
+            or args.show_known
+            or bool(policy is not None and policy.fail_on_reviewed)
+        )
+        if ledger_store is not None and not keep_reviewed_visible:
             hidden = _hide_reviewed(report_data, ledger_store)
             if hidden:
                 # Never silent: the user must know results were filtered even
@@ -1278,6 +1467,30 @@ def run(
     if args.correlate:
         print("", file=stdout)
         print(render_correlation(report_data, loaded.requests), file=stdout)
+    if args.value_stats:
+        print("", file=stdout)
+        print(
+            analytics_module.render_value_stats(
+                analytics_module.value_stats(loaded.requests)
+            ),
+            file=stdout,
+        )
+    if args.rule_coverage:
+        print("", file=stdout)
+        print(
+            analytics_module.render_rule_coverage(
+                analytics_module.rule_coverage(report_data, book)
+            ),
+            file=stdout,
+        )
+    if args.compare_presets:
+        print("", file=stdout)
+        print(
+            presets_module.render_preset_comparison(
+                presets_module.compare_presets(report_data)
+            ),
+            file=stdout,
+        )
 
     if args.save_report:
         try:
@@ -1375,6 +1588,8 @@ def run(
                 status=args.ledger_status,
                 reviewer=_reviewer_name(args),
                 note=args.review_note,
+                expire=args.ledger_expire or "",
+                owner=args.reviewer or "",
             )
         except ledger_module.LedgerError as exc:
             print(f"error: ledger write failed: {exc}", file=stderr)
@@ -1467,6 +1682,8 @@ def run(
 
     # -- gates: --policy first (more specific), then --fail-on-findings --
     if policy is not None:
+        if args.policy_include_reviewed:
+            policy = replace(policy, fail_on_reviewed=True)
         result = evaluate_policy(report_data, policy)
         if not quiet or not result.passed:
             print(f"pathscope: {result.describe()}", file=stderr)
@@ -1813,3 +2030,354 @@ def _run_stream(args, options, stdout, stderr, stdin_text) -> int:
         return EXIT_FINDINGS
     return EXIT_OK
 
+
+
+# ---------------------------------------------------------------------------
+# 2.4 handlers: term packs, projects, ledger expiry, calibration
+# ---------------------------------------------------------------------------
+def _handle_init_terms(args, stderr) -> int:
+    """``--init-terms FILE``: write a valid starter term pack."""
+    target = args.init_terms
+    directory = os.path.dirname(os.path.abspath(target))
+    if directory and not os.path.isdir(directory):
+        print(f"error: no such directory: {directory}", file=stderr)
+        return EXIT_USAGE
+    if os.path.exists(target):
+        print(f"error: '{target}' already exists; refusing to overwrite", file=stderr)
+        return EXIT_USAGE
+    name = os.path.splitext(os.path.basename(target))[0] or "my-project"
+    try:
+        with open(target, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(termpacks_module.starter_pack(name).to_json())
+    except OSError as exc:
+        print(f"error: cannot write '{target}': {exc.strerror or exc}", file=stderr)
+        return EXIT_USAGE
+    print(f"pathscope: wrote a starter term pack to {target}", file=stderr)
+    print(
+        "pathscope: edit 'terms', then pass it with --terms FILE",
+        file=stderr,
+    )
+    return EXIT_OK
+
+
+def _handle_list_terms(args, stdout, stderr) -> int:
+    """``--list-terms FILE``: validate and summarise packs."""
+    print(f"{PROGRAM} term packs", file=stdout)
+    print(f"  {'pack':<24} {'terms':>9} {'ignore':>10}  description", file=stdout)
+    failed = False
+    for path in args.list_terms:
+        try:
+            pack = termpacks_module.load_pack(path)
+        except termpacks_module.TermPackError as exc:
+            print(f"  error: {exc}", file=stderr)
+            failed = True
+            continue
+        print(f"  {termpacks_module.describe(pack)}", file=stdout)
+        if pack.terms:
+            print(f"    terms: {', '.join(pack.terms[:12])}", file=stdout)
+            if len(pack.terms) > 12:
+                print(f"    ... {len(pack.terms) - 12} more", file=stdout)
+    return EXIT_USAGE if failed else EXIT_OK
+
+
+def _handle_init_project(args, stderr) -> int:
+    """``--init-project DIR``: write DIR/.pathscope/project.json."""
+    base = os.path.abspath(args.init_project)
+    target_dir = os.path.join(base, project_module.PROJECT_DIR)
+    target = os.path.join(target_dir, project_module.PROJECT_FILE)
+    if os.path.exists(target):
+        print(f"error: '{target}' already exists; refusing to overwrite", file=stderr)
+        return EXIT_USAGE
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        payload = project_module.starter_project(os.path.basename(base) or "my-project")
+        with open(target, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+    except OSError as exc:
+        print(f"error: cannot write '{target}': {exc.strerror or exc}", file=stderr)
+        return EXIT_USAGE
+    print(f"pathscope: wrote {target}", file=stderr)
+    print(
+        "pathscope: paths in it are relative to the project root and must stay inside it",
+        file=stderr,
+    )
+    return EXIT_OK
+
+
+def _handle_show_project(args, stdout, stderr) -> int:
+    """``--show-project``: what discovery found and what it would apply."""
+    try:
+        discovered = project_module.discover(enabled=not args.no_project)
+    except project_module.ProjectError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    print(
+        project_module.render_project(
+            discovered,
+            searched_from=os.getcwd(),
+        ),
+        file=stdout,
+    )
+    return EXIT_OK
+
+
+def _handle_ledger_expiry(args, stdout, stderr) -> int:
+    """``--ledger-stale`` / ``--ledger-refresh``."""
+    if not args.ledger:
+        print("error: --ledger-stale and --ledger-refresh need --ledger FILE",
+              file=stderr)
+        return EXIT_USAGE
+    try:
+        store = ledger_module.open_ledger(args.ledger)
+    except ledger_module.LedgerError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    try:
+        stale = store.stale()
+        if args.ledger_refresh:
+            changed = 0
+            for review in stale:
+                if store.clear_expiry(review.fingerprint,
+                                      reviewer=_reviewer_name(args)):
+                    changed += 1
+            print(
+                f"pathscope: cleared the expiry on {changed} review(s)",
+                file=stderr,
+            )
+            stale = store.stale()
+        print(render_stale_reviews(stale), file=stdout)
+        return EXIT_OK
+    finally:
+        store.close()
+
+
+def _handle_ledger_scores(args, stdout, stderr) -> int:
+    """``--ledger-scores``: score distribution of ledger reviews."""
+    if not args.ledger:
+        print("error: --ledger-scores needs --ledger FILE", file=stderr)
+        return EXIT_USAGE
+    try:
+        store = ledger_module.open_ledger(args.ledger)
+    except ledger_module.LedgerError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    try:
+        print(
+            calibrate_module.render_ledger_scores(store.all_reviews()),
+            file=stdout,
+        )
+        return EXIT_OK
+    finally:
+        store.close()
+
+
+def _handle_calibrate(args, stdout, stderr) -> int:
+    """``--calibrate``: recommend a threshold from the ledger."""
+    if not args.ledger:
+        print("error: --calibrate needs --ledger FILE", file=stderr)
+        return EXIT_USAGE
+    try:
+        store = ledger_module.open_ledger(args.ledger)
+    except ledger_module.LedgerError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    try:
+        try:
+            result = calibrate_module.calibrate(store)
+        except calibrate_module.CalibrationError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        print(calibrate_module.render_calibration(result), file=stdout)
+        return EXIT_OK
+    finally:
+        store.close()
+
+
+def render_stale_reviews(reviews) -> str:
+    """Text table for ``--ledger-stale``."""
+    lines = ["PathScope stale reviews", "=" * 84]
+    if not reviews:
+        lines.append("No expired reviews: every acceptance is still current.")
+        return "\n".join(lines)
+    lines.append(
+        f"{len(reviews)} review(s) passed their expiry and need another look:"
+    )
+    lines.append("")
+    lines.append(
+        f"{'status':<16} {'host':<22} {'parameter':<20} {'expired':<12} "
+        f"{'reviewer':<12} fingerprint"
+    )
+    for review in reviews[: analytics_module.MAX_TABLE_ROWS]:
+        lines.append(
+            f"{review.status:<16} {review.host[:22]:<22} {review.parameter[:20]:<20} "
+            f"{review.expires_at[:10]:<12} {review.reviewer[:12]:<12} "
+            f"{review.fingerprint}"
+        )
+    if len(reviews) > analytics_module.MAX_TABLE_ROWS:
+        lines.append(f"... {len(reviews) - analytics_module.MAX_TABLE_ROWS} more")
+    lines.append("")
+    lines.append(
+        "These still hide their candidates. Re-review them, then either set a new "
+    )
+    lines.append("expiry or clear it with --ledger-refresh.")
+    return "\n".join(lines)
+
+
+def _apply_project(args, project) -> list:
+    """Fill unset command-line options from a discovered project.
+
+    Returns the list of option names the project supplied, for the stderr note.
+    A flag already on the command line is never touched.
+    """
+    supplied: list = []
+    pairs = (
+        ("config", "config"),
+        ("policy", "policy"),
+        ("rules", "rules"),
+        ("baseline", "baseline"),
+        ("ledger", "ledger"),
+        ("history", "history"),
+    )
+    for attribute, label in pairs:
+        if getattr(args, attribute, None):
+            continue
+        value = getattr(project, attribute, "")
+        if value:
+            setattr(args, attribute, value)
+            supplied.append(label)
+    if not args.terms and project.terms:
+        args.terms = list(project.terms)
+        supplied.append("terms")
+    return supplied
+
+
+# ---------------------------------------------------------------------------
+# 2.4: capture diff and HTML/JS extraction runners
+# ---------------------------------------------------------------------------
+def _load_capture(path: str, input_format: str):
+    """Load one capture file through the normal input pipeline."""
+    if not os.path.exists(path):
+        raise InputError(f"capture not found: {path}")
+    return load_file(path, input_format)
+
+
+def _run_capture_diff(args, stdout, stderr) -> int:
+    """``--diff-capture OLD``: compare an earlier capture with ``-i`` files."""
+    if not args.input:
+        print(
+            "error: --diff-capture needs the new capture via -i/--input "
+            f"(got {PROGRAM} --diff-capture old.har -i new.har)",
+            file=stderr,
+        )
+        return EXIT_USAGE
+    try:
+        old = _load_capture(args.diff_capture, args.input_format)
+    except (InputError, OSError) as exc:
+        print(f"error: cannot read '{args.diff_capture}': {exc}", file=stderr)
+        return EXIT_USAGE
+    new = LoadResult()
+    for path in args.input:
+        try:
+            new.extend(_load_capture(path, args.input_format))
+        except (InputError, OSError) as exc:
+            print(f"error: cannot read '{path}': {exc}", file=stderr)
+            return EXIT_USAGE
+    try:
+        diff = capturediff_module.compare(old.requests, new.requests)
+    except capturediff_module.CaptureDiffError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+
+    if args.diff_json:
+        payload = diff.as_dict()
+        payload["tool"] = PROGRAM
+        payload["version"] = __version__
+        payload["before"] = args.diff_capture
+        payload["after"] = list(args.input)
+        payload["network_requests_made"] = 0
+        print(json.dumps(payload, indent=2, ensure_ascii=False), file=stdout)
+    else:
+        print(
+            capturediff_module.render_diff(
+                diff, old_label=args.diff_capture, new_label=", ".join(args.input)
+            ),
+            file=stdout,
+        )
+    if not args.quiet:
+        print(
+            f"pathscope: {len(diff.changes)} parameter change(s), "
+            f"{len(diff.new_endpoints)} new endpoint(s)",
+            file=stderr,
+        )
+    return EXIT_FINDINGS if diff.has_differences else EXIT_OK
+
+
+def _run_extract(args, options, stdout, stderr) -> int:
+    """``--extract FILE``: analyse endpoint strings found in local HTML/JS."""
+    if args.url or args.input:
+        print(
+            "error: --extract reads local files; drop --url/-i or run them separately",
+            file=stderr,
+        )
+        return EXIT_USAGE
+    try:
+        found = extractor_module.extract_paths(
+            args.extract,
+            base_host=args.extract_host or "",
+            keep_all_hosts=args.extract_all_hosts,
+        )
+    except extractor_module.ExtractError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    if not found.requests:
+        print(extractor_module.render_extract(found), file=stdout)
+        for warning in found.warnings:
+            print(f"warning: {warning}", file=stderr)
+        return EXIT_USAGE
+
+    report_data = analyze_requests(found.requests, options)
+    report_data.warnings = list(found.warnings) + list(report_data.warnings)
+    report_data.rules = options.book.as_dict()
+    report_data.rules_source = options.book.source
+    colors = Palette(supports_color(stdout) and not args.no_color)
+    print(extractor_module.render_extract(found), file=stdout)
+    print("", file=stdout)
+    if args.output_format == FORMAT_TEXT:
+        print(render_text(report_data, colors, group_by=args.group_by), file=stdout)
+    else:
+        print(render(report_data, args.output_format, colors), file=stdout)
+    if args.save_report:
+        try:
+            write_report(args.save_report, report_data, interactive=args.interactive)
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot write report: {exc}", file=stderr)
+            return EXIT_USAGE
+    if not args.quiet:
+        print(f"pathscope: {summarize(report_data)}", file=stderr)
+        print(
+            "pathscope: candidates are for manual review, not confirmed vulnerabilities",
+            file=stderr,
+        )
+    if args.fail_on_findings and report_data.new_count:
+        return EXIT_FINDINGS
+    return EXIT_OK
+
+
+def _mark_reviewed_status(report_data, ledger_store) -> int:
+    """Set ``finding.status = "reviewed"`` for fingerprints in the ledger.
+
+    This is what makes ``--ledger`` consistent across *every* output: SARIF
+    suppressions, JUnit ``<skipped>``, the policy gate and the text report all
+    already understand the ``reviewed`` status, so marking happens once here
+    rather than in each renderer.
+    """
+    reviewed = ledger_store.fingerprints()
+    if not reviewed:
+        return 0
+    marked = 0
+    for finding in report_data.findings:
+        if finding.fingerprint in reviewed and finding.status != "reviewed":
+            finding.status = "reviewed"
+            marked += 1
+    return marked
