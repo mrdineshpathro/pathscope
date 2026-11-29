@@ -175,6 +175,12 @@ def _eligible(finding: Finding, policy: Policy) -> bool:
     # the gate too, unless the policy explicitly asks to keep failing on it.
     if finding.status == "reviewed" and not policy.fail_on_reviewed:
         return False
+    # A waiver exists for exactly one reason: to stop this gate from failing on
+    # an accepted risk. Honouring it conditionally would make it decorative.
+    # `fail_on_reviewed` deliberately does not re-enable waivers -- a waiver is
+    # a declared, owned, usually time-limited exception, not a review note.
+    if finding.status == "waived":
+        return False
     return True
 
 

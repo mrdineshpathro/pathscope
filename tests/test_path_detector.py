@@ -1148,7 +1148,7 @@ class TestSafety(unittest.TestCase):
             "pathlib", "textwrap", "xml", "xml.etree", "xml.etree.ElementTree",
             "base64", "copy", "hashlib", "html", "time", "math", "sqlite3",
             "zipfile", "curses", "platform", "shutil", "tempfile", "textwrap",
-            "calendar", "shlex", "hmac", "secrets",
+            "calendar", "shlex", "hmac", "secrets", "datetime", "fnmatch", "hashlib",
         }
         for path in project_modules():
             tree = ast.parse(path.read_text(encoding="utf-8"))

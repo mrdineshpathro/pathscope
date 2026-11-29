@@ -96,6 +96,23 @@ def dedupe(items: Iterable[str]) -> List[str]:
     return result
 
 
+def display_location(host: str, resource: str) -> str:
+    """``host`` + ``resource`` without doubling the host.
+
+    A finding's ``resource`` is usually a full URL (``https://a.test/view``) and
+    occasionally a bare path. Concatenating ``host`` onto it produces
+    ``a.testhttps://a.test/view`` -- a defect that has now been introduced in
+    three separate modules, so it lives here instead of being re-typed.
+    """
+    from urllib.parse import urlsplit
+
+    resource = resource or "/"
+    parts = urlsplit(resource)
+    if parts.scheme or parts.netloc:
+        return f"{host}{parts.path or '/'}" if parts.path else host
+    return f"{host}{resource.split('?', 1)[0]}"
+
+
 def encode_display(text: str) -> str:
     """Flatten ``text`` onto one display line.
 

@@ -181,7 +181,12 @@ def render_github_annotations(report: Report) -> str:
 # ---------------------------------------------------------------------------
 def _selftest_checks() -> List[tuple]:
     """Assertions about this installation. Returns ``[(name, callable)]``."""
+    import os as _os
+
     from . import config, heuristics, sources, textutil, writers
+
+    def _join(*parts: str) -> str:
+        return _os.path.join(*parts)
 
     def banner_exact() -> None:
         lines = banner_lines()
@@ -508,6 +513,123 @@ def _selftest_checks() -> List[tuple]:
                 "a report with findings must not claim there are none"
             )
 
+    def waivers_demand_ownership() -> None:
+        from . import waivers
+
+        base = {"host": "a.test", "reason": "r", "owner": "o"}
+        waivers.parse_waivers({"waivers": [base]})
+        for missing in ("reason", "owner"):
+            payload = {k: v for k, v in base.items() if k != missing}
+            try:
+                waivers.parse_waivers({"waivers": [payload]})
+            except waivers.WaiverError:
+                continue
+            raise AssertionError(f"a waiver without '{missing}' was accepted")
+        try:
+            waivers.parse_waivers({"waivers": [{"reason": "r", "owner": "o"}]})
+        except waivers.WaiverError:
+            pass
+        else:
+            raise AssertionError("a waiver matching everything was accepted")
+
+    def expired_waiver_hides_nothing() -> None:
+        from . import detector, sources, waivers
+
+        report = detector.analyze_requests(
+            sources.load_url_lines(
+                ["https://a.test/view?file=../../etc/passwd"], "url", "selftest"
+            ).requests,
+            detector.AnalysisOptions(),
+        )
+        loaded = waivers.parse_waivers(
+            {
+                "waivers": [
+                    {
+                        "host": "a.test",
+                        "parameter": "file",
+                        "reason": "old",
+                        "owner": "o",
+                        "expires": "2000-01-01",
+                    }
+                ]
+            }
+        )
+        hidden, skipped = waivers.apply_waivers(report.findings, loaded)
+        assert hidden == 0, f"an expired waiver hid {hidden} finding(s)"
+        assert skipped == 1, skipped
+        assert all(f.status != "waived" for f in report.findings)
+
+    def query_parser_never_evaluates() -> None:
+        from . import query
+
+        for expression in ("__import__('os')", "score > 1; import os"):
+            try:
+                query.parse(expression)
+            except query.QueryError:
+                continue
+            raise AssertionError(f"the query parser accepted {expression!r}")
+        node = query.parse("score > 20 and confidence = high")
+        assert query.describe(node), "a parsed filter must describe itself"
+
+    def simulation_cannot_alter_the_run() -> None:
+        from . import detector, simulate, sources
+
+        options = detector.AnalysisOptions()
+        before = dict(options.book.weights)
+        requests = sources.load_url_lines(
+            ["https://a.test/view?file=../../etc/passwd"], "url", "selftest"
+        ).requests
+        result = simulate.simulate(
+            requests, options, simulate.parse_changes("name-exact=off")
+        )
+        assert result.before is not None and result.after is not None
+        assert options.book.weights == before, "simulation mutated the real rule book"
+
+    def attestation_detects_edits() -> None:
+        import json as _json
+        import tempfile as _tempfile
+
+        from . import attest
+
+        built = attest.build(inputs=[], rendered="original body")
+        handle = _tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8"
+        )
+        handle.write(built.render())
+        handle.close()
+        try:
+            assert attest.verify(handle.name, rendered="original body") == []
+            problems = attest.verify(handle.name, rendered="edited body")
+            assert problems, "an edited report must not verify"
+            payload = _json.loads(built.render())
+            assert payload["signature"] is None, "an attestation is not a signature"
+        finally:
+            import os as _os
+
+            _os.unlink(handle.name)
+
+    def merge_conflicts_are_visible() -> None:
+        import tempfile as _tempfile
+
+        from . import ledger, ledgermerge
+
+        directory = _tempfile.mkdtemp(prefix="pathscope-selftest-")
+        try:
+            left = ledger.open_ledger(_join(directory, "l.db"))
+            right = ledger.open_ledger(_join(directory, "r.db"))
+            left.record("fp", status="accepted", reviewer="a")
+            right.record("fp", status="false-positive", reviewer="b")
+            result = ledgermerge.plan(left, right)
+            left.close()
+            right.close()
+            assert len(result.conflicts) == 1, len(result.conflicts)
+            assert not result.applied, "plan() must never write"
+            assert "accepted" in result.conflicts[0].describe()
+        finally:
+            import shutil as _shutil
+
+            _shutil.rmtree(directory, ignore_errors=True)
+
     def completion_tracks_the_parser() -> None:
         from . import completion, cli
 
@@ -548,6 +670,12 @@ def _selftest_checks() -> List[tuple]:
         ("a spec template matches one segment", spec_templates_match_one_segment),
         ("the PR comment states the truth", pr_comment_states_the_truth),
         ("completion tracks the parser", completion_tracks_the_parser),
+        ("waivers demand a reason and an owner", waivers_demand_ownership),
+        ("an expired waiver hides nothing", expired_waiver_hides_nothing),
+        ("the query parser never evaluates", query_parser_never_evaluates),
+        ("simulation cannot alter the real run", simulation_cannot_alter_the_run),
+        ("attestation detects an edited report", attestation_detects_edits),
+        ("a merge conflict is never silent", merge_conflicts_are_visible),
     ]
 
 

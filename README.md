@@ -74,14 +74,24 @@ reviewing for path-traversal risk.**
 43. [Pull-request comments](#pull-request-comments)
 44. [Host redaction](#host-redaction)
 45. [Shell completion](#shell-completion)
-46. [Exit codes](#exit-codes)
-47. [Detection rules](#detection-rules)
-48. [Configuration file](#configuration-file)
-49. [Tests](#tests)
-50. [Project layout](#project-layout)
-51. [Limitations](#limitations)
-52. [FAQ](#faq)
-53. [Authorization and legal](#authorization-and-legal)
+46. [Waivers](#waivers)
+47. [Suppression audit](#suppression-audit)
+48. [Rule precision](#rule-precision)
+49. [Rule impact](#rule-impact)
+50. [Weight simulation](#weight-simulation)
+51. [Score-change explanation](#score-change-explanation)
+52. [Filtering with --where](#filtering-with---where)
+53. [Run attestation](#run-attestation)
+54. [Owner assignment](#owner-assignment)
+55. [Ledger merge](#ledger-merge)
+56. [Exit codes](#exit-codes)
+57. [Detection rules](#detection-rules)
+58. [Configuration file](#configuration-file)
+59. [Tests](#tests)
+60. [Project layout](#project-layout)
+61. [Limitations](#limitations)
+62. [FAQ](#faq)
+63. [Authorization and legal](#authorization-and-legal)
 
 ---
 
@@ -326,7 +336,7 @@ Example terminal output (values hidden):
 
 ```console
 $ python3 path_detector.py --url 'https://example.test/view?file=report.pdf'
-PathScope 2.5.0 - passive path-parameter triage
+PathScope 2.6.0 - passive path-parameter triage
 ----------------------------------------------------------------
 GitHub: https://github.com/mrdineshpathro
 Instagram: https://www.instagram.com/mr_dineshpatro
@@ -1673,6 +1683,317 @@ moment it exists, or nowhere at all. Value choices (`--format`, `--ledger-status
 
 ---
 
+## Waivers
+
+The ledger is a good review store and a bad review *artefact*: it is SQLite, it
+lives beside whoever ran the scan, and a pull request cannot show a diff of it.
+A waiver file is the opposite — plain JSON, in the repository, reviewed like code:
+
+```sh
+pathscope --init-waivers waivers.json
+pathscope -i capture.har --waivers waivers.json
+```
+
+```json
+{
+  "version": 1,
+  "waivers": [
+    {
+      "host": "api.acme.test",
+      "path": "/documents/*",
+      "parameter": "file",
+      "rule": "name-exact",
+      "reason": "validated against a signed allow-list upstream",
+      "owner": "platform-team",
+      "expires": "2027-01-31",
+      "ticket": "SEC-1234"
+    }
+  ]
+}
+```
+
+| Rule | Why it exists |
+|---|---|
+| `reason` and `owner` are required | an exception without either is anonymous and permanent |
+| at least one of `host`/`path`/`parameter`/`rule`/`location` | `{}` would waive every finding in every future run |
+| `expires` must be `YYYY-MM-DD` | a duration restarts every run, so it never expires |
+| unknown keys are errors | a typo in `expirse` must not create an immortal waiver |
+
+Waived findings are **hidden** and announced, exactly like ledger reviews;
+`--show-known` reveals them with their justification. `--waivers` also stops
+`--policy` from failing on them — that is what a waiver is for.
+
+---
+
+## Suppression audit
+
+Every suppression rots, and it rots silently, because suppressed rows are
+removed before rendering. `--suppression-audit` reads the inputs and reports
+what they are actually doing:
+
+```sh
+pathscope -i capture.har --baseline base.json --waivers waivers.json \
+          --ledger reviews.db --show-known --suppression-audit
+```
+
+```
+Baseline / suppression files (2)
+  [live     ] 2cc01c9e8a375a9e  -- matched 1 finding(s)
+  [DEAD     ] deadbeefdeadbeef (old)  -- matched 0 finding(s)
+
+Waivers (1)
+  [EXPIRED  ] a.test /view file  -- matched 1 finding(s)
+
+Summary
+  live       : 1
+  dead       : 1
+  overbroad  : 0
+  expired    : 1
+```
+
+* **dead** — matched nothing: an endpoint renamed, a parameter removed, a rule
+  changed. It looks like coverage in review and hides nothing in a run.
+* **overbroad** — one entry hiding more than 10 findings, usually a waiver that
+  named only a host.
+* **expired** — the acceptance outlived its date and no longer hides anything.
+
+The audit is read-only. Nothing is removed automatically; a human edits the file.
+
+---
+
+## Rule precision
+
+The ledger records what humans decided. Comparing that with the rules that
+produced each finding gives each rule a precision:
+
+```sh
+pathscope --ledger reviews.db --rule-precision
+```
+
+```
+  rule                       labelled accepted    fp precision  verdict
+  name-exact                       15       12     3       80%  earning its weight
+  name-weak                        10        1     9       10%  candidate for demotion
+  value-extension                   4        4     0      100%  thin evidence
+```
+
+Only `accepted` and `false-positive` count. `reviewed` means somebody looked,
+not what they concluded, so it carries no signal.
+
+Under **5** labelled findings a rule is reported but never judged — a precision
+from four rows is a coincidence. Every contributing rule is counted, not just
+the primary one.
+
+---
+
+## Rule impact
+
+`--rule-coverage` says whether a rule fired. `--rule-impact` says whether it
+*decided* anything:
+
+```sh
+pathscope -i capture.har --rule-impact
+```
+
+```
+  rule                         weight  seen leading deciding  points  share
+  name-exact                       35     3       3        2     105   48.8%
+  value-absolute                   12     3       1        1      36   16.7%
+  value-multi-segment               6     3       0        0      18    8.4%
+```
+
+`deciding` counts findings that would fall below the threshold without the
+rule. A rule can fire 300 times and decide nothing, and another can fire twice
+and decide everything. Demotions are shown with their sign rather than
+pretending they have no effect.
+
+---
+
+## Weight simulation
+
+Changing a weight is a guess unless you can see what it does. `--simulate`
+**re-analyses** the same input under hypothetical weights:
+
+```sh
+pathscope -i capture.har --simulate "name-weak=-10,value-absolute=off"
+```
+
+```
+Candidates
+             before      after delta
+  total          4  ->  0        -4
+  high           1  ->  0        -1
+
+No longer reported (4)
+  - a.test/view [query] download
+```
+
+Syntax: `rule=-10`, `rule=off` (disable), `rule=default` (reset). Comma
+separated, one change per rule.
+
+It re-analyses rather than subtracting the rule's share from recorded scores,
+because scores are capped at 100, demotions can floor them at 0, and removing
+the leading rule changes which rule is primary. Arithmetic on the recorded score
+would be wrong in all three cases.
+
+The real report is printed unchanged and the exit code is untouched, so
+`--simulate` is safe in a pipeline. Apply a change through a `--rules` file.
+
+---
+
+## Score-change explanation
+
+`--baseline` answers "what is new". This answers a different question: *the
+finding did not appear or disappear — why did its score move?*
+
+```sh
+pathscope -i before.har --format json > before.json
+pathscope -i after.har  --format json > after.json
+pathscope --explain-diff before.json --explain-diff after.json
+```
+
+```
+tracked 4 finding(s): 3 changed score, 1 unchanged.
+
+  a.test/view [query] file: 73 -> 53 (-20)
+    confidence high -> medium
+    + parameter name contains path-related term 'file' (+15, was +35)
+```
+
+Identity is (host, path, parameter, location) — the tuple that survives new
+values and different source labels — so a finding is tracked even when its
+primary rule changed.
+
+Where the saved report has signed contributions, the diff names the exact rule
+whose evidence moved. Where it does not, it says so rather than inventing a
+cause.
+
+---
+
+## Filtering with --where
+
+```sh
+pathscope -i capture.har --where "score > 60 and confidence = high"
+pathscope -i capture.har --where "host ~= *.api.test and not status = known"
+pathscope -i capture.har --where "rule starts_with name- or parameter in file,template"
+```
+
+| Part | Supported |
+|---|---|
+| fields | `host`, `resource`, `parameter`, `location`, `rule`, `confidence`, `status`, `method`, `source`, `fingerprint`, `score`, `occurrences` |
+| operators | `=` `!=` `>` `>=` `<` `<=` `~=` (glob) `in` `starts_with` `ends_with` `contains` |
+| combining | `and` (binds tighter than) `or`, `not` |
+| values | bare words, or `"quoted strings"` |
+
+**`eval` is never used.** The expression is tokenised, parsed into a small tree,
+and applied through a fixed set of field accessors, so a crafted expression can
+filter rows — it cannot execute anything.
+
+Errors name the position: `unknown field 'scor' at position 1 (known: ...)`.
+A filter that silently matches nothing is how people decide a tool is broken.
+
+`--where` changes what you *see*, never the exit code: `--fail-on-findings` and
+`--policy` still judge the unfiltered set, so a filter cannot create a false
+green. `--where-json` writes just the matched findings.
+
+---
+
+## Run attestation
+
+An attestation binds a run to its inputs and settings:
+
+```sh
+pathscope -i capture.har --format json --attest run.attest.json > report.json
+pathscope -i capture.har --format json --verify-attest run.attest.json > report2.json
+```
+
+```json
+{
+  "tool": "PathScope",
+  "version": "2.6.0",
+  "schema": 1,
+  "created": "2026-11-29T10:11:12Z",
+  "digests": { "inputs": "sha256:...", "settings": "sha256:...", "output": "sha256:..." },
+  "counts": { "requests": 5, "parameters": 7, "candidates": 3 },
+  "signature": null,
+  "signature_note": "not signed: an attestation is a digest, not proof of authorship"
+}
+```
+
+**What it is:** a digest. Two runs with the same input bytes and the same
+settings produce the same input and settings digests, and an edited report no
+longer matches its output digest.
+
+**What it is not:** a signature. It says nothing about *who* ran it — that needs
+a key, and PathScope has no keystore. The file says so in its own body rather
+than implying more.
+
+Input digests cover **bytes**, so attesting a capture full of secrets discloses
+nothing about them. Values never appear in an attestation.
+
+---
+
+## Owner assignment
+
+```sh
+pathscope -i capture.har --ledger reviews.db --assign-owners alice,bob,carol
+pathscope -i capture.har --assign-owners alice,bob,carol --assign-dir work/
+```
+
+```
+  bob                          1   25.0%  ########
+  carol                        3   75.0%  ######################
+```
+
+Assignment uses a **rendezvous hash**: hash each finding against each owner and
+give it to the highest scorer. That buys three properties round-robin cannot:
+
+* the same finding goes to the same owner on every machine, so re-running does
+  not reshuffle a half-finished review;
+* adding findings never moves an existing one;
+* adding an owner takes a proportional share instead of reassigning everything.
+
+`--assign-by host` (default) keeps all of one host's work with one person, so
+two people never reach different conclusions about the same code. Also
+available: `path`, `parameter`, `rule`, `foundry`.
+
+Shares are proportional **in expectation**, not forced equal — forcing exact
+balance would break both stability properties. The real split is printed, so an
+uneven result is visible rather than hidden.
+
+---
+
+## Ledger merge
+
+Two reviewers, two local ledgers, both full of real decisions.
+
+```sh
+pathscope --ledger mine.db --ledger-merge theirs.db            # dry run
+pathscope --ledger mine.db --ledger-merge theirs.db --merge-apply
+```
+
+```
+  added     : 1
+  unchanged : 0
+  conflicts : 1
+```
+
+| Situation | Behaviour |
+|---|---|
+| same fingerprint, same status | keep the newer `updated_at`; nothing was in dispute |
+| same fingerprint, **different status** | a **conflict**, both decisions shown |
+| only in one ledger | carried across untouched |
+
+`--merge-prefer newer\|left\|right` makes the rule explicit instead of
+implicit. The **dry run is the default** because a merge that runs by accident
+is unrecoverable.
+
+Audit events are never rewritten: the destination records each merged row as a
+`merged` event, so "alice accepted this on the 3rd" survives a merge that
+preferred bob's later decision.
+
+---
+
 ## Exit codes
 
 | Code | Meaning |
@@ -1815,6 +2136,16 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
                          [--redact-hosts] [--redact-key SECRET]
                          [--redact-prefix TEXT] [--redact-length N]
                          [--completion SHELL]
+                         [--waivers FILE] [--init-waivers FILE] [--list-waivers]
+                         [--suppression-audit] [--audit-json]
+                         [--rule-precision] [--rule-impact]
+                         [--simulate CHANGES] [--simulate-json]
+                         [--explain-diff OLD.json]
+                         [--where EXPR] [--where-json]
+                         [--attest FILE] [--verify-attest FILE]
+                         [--assign-owners LIST] [--assign-by KEY] [--assign-dir DIR]
+                         [--ledger-merge OTHER] [--merge-apply]
+                         [--merge-prefer {newer,left,right}] [--merge-json]
 ```
 
 | Option | Description |
@@ -1928,6 +2259,27 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
 | `--redact-prefix TEXT` | Prefix for `--redact-hosts` pseudonyms (default `host-`). |
 | `--redact-length N` | Hex characters in `--redact-hosts` pseudonyms (default 8). |
 | `--completion SHELL` | Print a completion script generated from the parser (`bash`/`zsh`/`fish`/`powershell`). |
+| `--waivers FILE` | Load committable JSON waivers; repeatable. |
+| `--init-waivers FILE` | Write a starter waiver file and exit. |
+| `--list-waivers` | Show the loaded waivers and what each matched. |
+| `--suppression-audit` | Report dead, overbroad and expired suppressions. |
+| `--audit-json` | With `--suppression-audit`, emit JSON. |
+| `--rule-precision` | Precision per rule from labelled ledger reviews, then exit. |
+| `--rule-impact` | How much each rule contributes to what is reported. |
+| `--simulate CHANGES` | Re-analyse under hypothetical weights, e.g. `name-weak=-10,x=off`. |
+| `--simulate-json` | With `--simulate`, emit JSON. |
+| `--explain-diff OLD.json` | With a second report, explain which scores moved and why; then exit. |
+| `--where EXPR` | Filter findings, e.g. `score > 60 and confidence = high`. |
+| `--where-json` | With `--where`, emit the filtered findings as JSON. |
+| `--attest FILE` | Write a JSON digest of inputs, settings and output. |
+| `--verify-attest FILE` | Check a report against an attestation. |
+| `--assign-owners LIST` | Split open work across owners. |
+| `--assign-by KEY` | Stratum for `--assign-owners` (`host`/`path`/`parameter`/`rule`/`foundry`). |
+| `--assign-dir DIR` | Write one Markdown worklist per owner into DIR. |
+| `--ledger-merge OTHER` | Plan a merge of OTHER into `--ledger` (dry run unless `--merge-apply`). |
+| `--merge-apply` | With `--ledger-merge`, actually write the merge. |
+| `--merge-prefer SIDE` | Which side wins a status conflict (`newer`/`left`/`right`). |
+| `--merge-json` | With `--ledger-merge`, emit the plan as JSON. |
 | `-q, --quiet` | Suppress warnings and the stderr summary. |
 | `--no-color` | Disable colour on terminals. |
 | `--no-banner` | Suppress the startup banner. |
@@ -1988,7 +2340,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/test_path_detector.py
 ```
 
-636 tests cover exactly the behaviours this tool promises:
+769 tests cover exactly the behaviours this tool promises:
 
 | Area | What is asserted |
 |---|---|
@@ -2043,6 +2395,16 @@ python3 tests/test_path_detector.py
 | PR comment | marker, honest verdict, row budget, pipe escaping |
 | Redaction | keyed stability, paths preserved, fingerprints untouched |
 | Completion | all four shells, bash syntax, tracks new parser flags |
+| Waivers | required reason/owner, expiry is a date, expired hides nothing |
+| Suppression audit | live/dead/overbroad/expired, read-only |
+| Rule precision | per-rule precision, thin evidence unjudged, labels only |
+| Rule impact | points, deciding vs appeared, demotion signs |
+| Simulation | spec parsing, re-analysis, never mutates the real book |
+| Explain diff | tracked identity, rule-level causes, tamper evidence |
+| `--where` | operators, precedence, clear errors, no `eval` anywhere |
+| Attestation | digest stability, tamper detection, unsigned by design |
+| Assignment | determinism, one owner per stratum, stability under growth |
+| Ledger merge | conflicts surfaced, dry run default, audit preserved |
 
 ---
 
@@ -2094,6 +2456,16 @@ pathscope/
 │   ├── prcomment.py            # pull-request comment renderer
 │   ├── redact.py               # host pseudonymisation
 │   ├── completion.py           # generated shell completion
+│   ├── waivers.py              # committable JSON waivers
+│   ├── audit.py                # suppression rot audit
+│   ├── precision.py            # per-rule precision from the ledger
+│   ├── impact.py               # per-rule contribution to what is shown
+│   ├── simulate.py             # hypothetical weight re-analysis
+│   ├── scorechange.py          # why a score moved between two reports
+│   ├── query.py                # safe --where expression parser
+│   ├── attest.py               # run digests (deliberately unsigned)
+│   ├── assign.py               # rendezvous-hash owner assignment
+│   ├── ledgermerge.py          # conflict-surfacing ledger merge
 │   └── __main__.py             # enables `python3 -m pathscope`
 ├── tests/
 │   ├── test_path_detector.py   # core suite (offline)
@@ -2101,7 +2473,8 @@ pathscope/
 │   ├── test_features_v22.py    # 2.2 regression suite
 │   ├── test_features_v23.py    # 2.3 feature suite (one class per feature)
 │   ├── test_features_v24.py    # 2.4 feature suite (one class per feature)
-│   └── test_features_v25.py    # 2.5 feature suite (one class per feature)
+│   ├── test_features_v25.py    # 2.5 feature suite (one class per feature)
+│   └── test_features_v26.py    # 2.6 feature suite (one class per feature)
 ├── install.sh                  # POSIX one-command installer
 ├── install.cmd                 # Windows installer
 ├── Dockerfile                  # slim, unprivileged, --self-test healthcheck

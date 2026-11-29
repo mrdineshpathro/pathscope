@@ -34,7 +34,17 @@ from .presets import (
     resolve_preset,
 )
 from . import presets as presets_module
+from . import assign as assign_module
+from . import attest as attest_module
+from . import audit as audit_module
 from . import completion as completion_module
+from . import impact as impact_module
+from . import ledgermerge as ledgermerge_module
+from . import precision as precision_module
+from . import query as query_module
+from . import scorechange as scorechange_module
+from . import simulate as simulate_module
+from . import waivers as waivers_module
 from . import families as families_module
 from . import openapi as openapi_module
 from . import prcomment as prcomment_module
@@ -680,6 +690,119 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-project",
         action="store_true",
         help="ignore any .pathscope/project.json above the working directory",
+    )
+
+    v26 = parser.add_argument_group("governance and rule tuning")
+    v26.add_argument(
+        "--waivers",
+        metavar="FILE",
+        action="append",
+        default=[],
+        help="load committable JSON waivers (repeatable)",
+    )
+    v26.add_argument(
+        "--init-waivers",
+        metavar="FILE",
+        help="write a starter waiver file and exit",
+    )
+    v26.add_argument(
+        "--list-waivers",
+        action="store_true",
+        help="show the loaded waivers, what each matched, and then continue",
+    )
+    v26.add_argument(
+        "--suppression-audit",
+        action="store_true",
+        help="report dead, overbroad and expired suppressions",
+    )
+    v26.add_argument(
+        "--audit-json",
+        action="store_true",
+        help="with --suppression-audit, emit JSON",
+    )
+    v26.add_argument(
+        "--rule-precision",
+        action="store_true",
+        help="precision per rule from labelled ledger reviews, then exit",
+    )
+    v26.add_argument(
+        "--rule-impact",
+        action="store_true",
+        help="how much each rule contributes to what is reported",
+    )
+    v26.add_argument(
+        "--simulate",
+        metavar="CHANGES",
+        help="re-analyse under hypothetical weights, e.g. 'name-weak=-10,x=off'",
+    )
+    v26.add_argument(
+        "--simulate-json",
+        action="store_true",
+        help="with --simulate, emit JSON instead of text",
+    )
+    v26.add_argument(
+        "--explain-diff",
+        metavar="OLD.json",
+        action="append",
+        default=[],
+        help="with a second report, explain which scores moved and why; then exit",
+    )
+    v26.add_argument(
+        "--where",
+        metavar="EXPR",
+        help="filter findings, e.g. 'score > 60 and confidence = high'",
+    )
+    v26.add_argument(
+        "--where-json",
+        action="store_true",
+        help="with --where, emit the filtered findings as JSON and exit",
+    )
+    v26.add_argument(
+        "--attest",
+        metavar="FILE",
+        help="write a JSON digest of inputs, settings and output",
+    )
+    v26.add_argument(
+        "--verify-attest",
+        metavar="FILE",
+        help="check a report against an attestation",
+    )
+    v26.add_argument(
+        "--assign-owners",
+        metavar="LIST",
+        help="split open work across owners, e.g. alice,bob,carol",
+    )
+    v26.add_argument(
+        "--assign-by",
+        choices=("host", "path", "parameter", "rule", "foundry"),
+        default="host",
+        help="stratum for --assign-owners (default: host)",
+    )
+    v26.add_argument(
+        "--assign-dir",
+        metavar="DIR",
+        help="write one Markdown worklist per owner into DIR",
+    )
+    v26.add_argument(
+        "--ledger-merge",
+        metavar="OTHER",
+        help="plan a merge of OTHER into --ledger (dry run unless --merge-apply)",
+    )
+    v26.add_argument(
+        "--merge-apply",
+        action="store_true",
+        help="with --ledger-merge, actually write the merge",
+    )
+    v26.add_argument(
+        "--merge-prefer",
+        choices=("newer", "left", "right"),
+        default="newer",
+        help="which side wins a status conflict (default: newer)",
+    )
+    v26.add_argument(
+        "--merge-json",
+        action="store_true",
+        help="with --ledger-merge, emit the plan as JSON",
     )
 
     v25 = parser.add_argument_group("review workflow and safe sharing")
@@ -1330,6 +1453,14 @@ def run(
         return _handle_init_project(args, stderr)
     if args.init_scope:
         return _handle_init_scope(args, stderr)
+    if args.init_waivers:
+        return _handle_init_waivers(args, stderr)
+    if args.rule_precision:
+        return _handle_rule_precision(args, stdout, stderr)
+    if args.explain_diff:
+        return _handle_explain_diff(args, stdout, stderr)
+    if args.ledger_merge:
+        return _handle_ledger_merge(args, stdout, stderr)
     if args.show_project:
         return _handle_show_project(args, stdout, stderr)
     if args.ledger_stale or args.ledger_refresh:
@@ -1395,6 +1526,14 @@ def run(
         config.fold_names = False
     if args.no_demote:
         config.demote_shapes = False
+
+    where_filter = None
+    if args.where:
+        try:
+            where_filter = query_module.parse(args.where)
+        except query_module.QueryError as exc:
+            print(f"error: --where: {exc}", file=stderr)
+            return EXIT_USAGE
 
     book, code = _resolve_rule_book(args, stderr)
     if book is None:
@@ -1638,6 +1777,57 @@ def run(
                     f"in {args.ledger} (use --show-known to include)",
                     file=stderr,
                 )
+        # -- waivers: applied after the ledger, before every renderer and the
+        # policy, so all outputs agree on what has been accepted. --------------
+        waiver_set = None
+        if args.waivers:
+            try:
+                waiver_set = waivers_module.merge(
+                    [waivers_module.load_waivers(path) for path in args.waivers]
+                )
+            except waivers_module.WaiverError as exc:
+                print(f"error: {exc}", file=stderr)
+                return EXIT_USAGE
+            waived_count, expired_skipped = waivers_module.apply_waivers(
+                report_data.findings, waiver_set
+            )
+            if waived_count:
+                # Same contract as the ledger: filtered results are never
+                # silent, because a pipeline reading "0 candidates" from a
+                # fully-waived scan would draw exactly the wrong conclusion.
+                if args.show_known or args.list_waivers:
+                    print(
+                        f"pathscope: {waived_count} finding(s) waived by "
+                        f"{len(args.waivers)} waiver file(s) (shown)",
+                        file=stderr,
+                    )
+                else:
+                    print(
+                        f"pathscope: {waived_count} finding(s) waived by "
+                        f"{len(args.waivers)} waiver file(s) (hidden; "
+                        "--show-known to include)",
+                        file=stderr,
+                    )
+                    waived = [f for f in report_data.findings if f.status == "waived"]
+                    report_data.findings = [
+                        f for f in report_data.findings if f.status != "waived"
+                    ]
+                    for index, finding in enumerate(report_data.findings, start=1):
+                        finding.index = index
+                    del waived
+            if expired_skipped:
+                print(
+                    f"warning: {expired_skipped} waiver(s) have expired and hide "
+                    "nothing; run --suppression-audit",
+                    file=stderr,
+                )
+            if args.list_waivers:
+                print("", file=stdout)
+                print(
+                    waivers_module.render_waivers(waiver_set),
+                    file=stdout,
+                )
+
         should_scrub = not args.no_scrub and (
             args.scrub or args.bundle or args.playbook or args.dashboard
         )
@@ -1663,8 +1853,42 @@ def run(
             # Redaction changes what every output means, so it is announced even
             # with --quiet: a reader must know hosts are pseudonyms.
             print(f"pathscope: {redact_module.describe(host_map)}", file=stderr)
+        # The gate must judge the whole picture, not the slice the user asked
+        # to look at: a --where that excludes everything would otherwise turn
+        # --fail-on-findings into a silent pass. Snapshot the count first.
+        gate_candidate_count = len(report_data.findings)
+        if where_filter is not None:
+            # Filtering is a view: the policy still sees everything it was
+            # asked to judge, and the exit code is unchanged by --where.
+            matched = query_module.filter_findings(report_data.findings, where_filter)
+            if not quiet:
+                print(
+                    f"pathscope: --where matched {len(matched)} of "
+                    f"{len(report_data.findings)} finding(s)",
+                    file=stderr,
+                )
+            if args.where_json:
+                payload = {
+                    "where": query_module.describe(where_filter),
+                    "matched": len(matched),
+                    "total": len(report_data.findings),
+                    "findings": [finding.as_dict() for finding in matched],
+                }
+                rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+                report_data = replace(
+                    report_data, findings=list(matched)
+                )
+                matched_only = True
+            else:
+                report_data = replace(report_data, findings=list(matched))
+                matched_only = False
+        else:
+            matched_only = False
+
         if args.github_annotations:
             rendered = ci_module.render_github_annotations(report_data)
+        elif matched_only:
+            pass  # --where --where-json already produced the body
         elif args.summary_only:
             rendered = render_summary_only(report_data, colors)
         elif args.output_format == FORMAT_TEXT:
@@ -1760,6 +1984,71 @@ def run(
             )
         else:
             print(openapi_module.render_spec_report(spec_report), file=stdout)
+    if args.simulate:
+        try:
+            changes = simulate_module.parse_changes(args.simulate)
+            simulation = simulate_module.simulate(loaded.requests, options, changes)
+        except simulate_module.SimulationError as exc:
+            print(f"error: --simulate: {exc}", file=stderr)
+            return EXIT_USAGE
+        print("", file=stdout)
+        if args.simulate_json:
+            print(
+                json.dumps(simulation.as_dict(), indent=2, ensure_ascii=False),
+                file=stdout,
+            )
+        else:
+            print(simulate_module.render_simulation(simulation), file=stdout)
+    if args.rule_impact:
+        print("", file=stdout)
+        print(
+            impact_module.render_impact(
+                impact_module.rule_impact(report_data, book),
+                threshold=config.min_score,
+            ),
+            file=stdout,
+        )
+    if args.suppression_audit:
+        ledger_reviews = None
+        if ledger_store is not None:
+            ledger_reviews = ledger_store.all_reviews()
+        audit_report = audit_module.audit(
+            report_data,
+            baseline=baseline,
+            waivers=waiver_set,
+            ledger_reviews=ledger_reviews,
+        )
+        print("", file=stdout)
+        if args.audit_json:
+            print(
+                json.dumps(audit_report.as_dict(), indent=2, ensure_ascii=False),
+                file=stdout,
+            )
+        else:
+            print(audit_module.render_audit(audit_report), file=stdout)
+    if args.assign_owners:
+        try:
+            owners = assign_module.parse_owners(args.assign_owners)
+            distribution = assign_module.assign(
+                [f for f in report_data.findings if f.status not in ("known", "waived")],
+                owners,
+                strategy=args.assign_by,
+            )
+            if args.assign_dir:
+                written = assign_module.write_slices(args.assign_dir, distribution)
+        except assign_module.AssignError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        except OSError as exc:
+            print(f"error: cannot write worklists: {exc.strerror or exc}", file=stderr)
+            return EXIT_USAGE
+        print("", file=stdout)
+        print(assign_module.render_distribution(distribution), file=stdout)
+        if args.assign_dir:
+            print(
+                f"pathscope: wrote {len(written)} worklist file(s) to {args.assign_dir}",
+                file=stderr,
+            )
 
     if args.save_report:
         try:
@@ -1888,6 +2177,57 @@ def run(
                 f"({len(document.get('runs', []))} run(s) kept)",
                 file=stderr,
             )
+
+    if args.attest:
+        try:
+            attestation = attest_module.build(
+                inputs=list(args.input),
+                rendered=rendered,
+                settings={
+                    "min_score": config.min_score,
+                    "preset": args.preset or "",
+                    "format": args.output_format,
+                    "dedupe_by": args.dedupe_by,
+                    "name_lang": list(config.name_lang),
+                    "rules": dict(report_data.rules),
+                    "rules_source": report_data.rules_source,
+                    "sample_seed": args.sample_seed if args.sample else 0,
+                    "sample_size": args.sample,
+                    "waivers": list(args.waivers),
+                    "where": args.where or "",
+                },
+                counts={
+                    "requests": report_data.requests_analyzed,
+                    "parameters": report_data.parameters_analyzed,
+                    "candidates": report_data.candidate_count,
+                },
+            )
+            with open(args.attest, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(attestation.render())
+        except (attest_module.AttestationError, OSError) as exc:
+            print(f"error: cannot write attestation: {exc}", file=stderr)
+            return EXIT_USAGE
+        if not quiet:
+            print(
+                f"pathscope: wrote attestation to {args.attest} "
+                f"(digests only; values are never included)",
+                file=stderr,
+            )
+
+    if args.verify_attest:
+        try:
+            problems = attest_module.verify(
+                args.verify_attest, rendered=rendered, inputs=list(args.input)
+            )
+        except attest_module.AttestationError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        print(
+            attest_module.render_verification(problems, args.verify_attest),
+            file=stderr,
+        )
+        if problems:
+            return EXIT_FINDINGS
 
     if args.mark_reviewed:
         ledger = _read_mark_reviewed(args.mark_reviewed)
@@ -2029,7 +2369,7 @@ def run(
             return EXIT_FINDINGS
         return EXIT_OK
 
-    if args.fail_on_findings and report_data.new_count:
+    if args.fail_on_findings and gate_candidate_count:
         return EXIT_FINDINGS
     return EXIT_OK
 
@@ -2435,6 +2775,108 @@ def _handle_init_scope(args, stderr) -> int:
         "note: a scope file records intent, it does not grant authorisation.",
         file=stderr,
     )
+    return EXIT_OK
+
+
+def _handle_init_waivers(args, stderr) -> int:
+    """``--init-waivers FILE``: write a starter waiver file."""
+    path = args.init_waivers
+    if os.path.exists(path):
+        print(f"error: refusing to overwrite existing file '{path}'", file=stderr)
+        return EXIT_USAGE
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(waivers_module.starter_waivers())
+    except OSError as exc:
+        print(f"error: cannot write '{path}': {exc.strerror or exc}", file=stderr)
+        return EXIT_USAGE
+    print(f"wrote starter waivers to {path}", file=stderr)
+    print(
+        "note: every waiver needs a reason, an owner and (ideally) an expiry.",
+        file=stderr,
+    )
+    return EXIT_OK
+
+
+def _handle_rule_precision(args, stdout, stderr) -> int:
+    """``--rule-precision``: precision per rule from the ledger, then exit."""
+    if not args.ledger:
+        print("error: --rule-precision needs --ledger FILE", file=stderr)
+        return EXIT_USAGE
+    try:
+        store = ledger_module.open_ledger(args.ledger)
+    except ledger_module.LedgerError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    try:
+        reviews = store.all_reviews()
+    finally:
+        store.close()
+    report = precision_module.rule_precision(reviews)
+    print(precision_module.render_precision(report), file=stdout)
+    return EXIT_OK
+
+
+def _handle_explain_diff(args, stdout, stderr) -> int:
+    """``--explain-diff OLD.json NEW.json``: why scores moved, then exit."""
+    if len(args.explain_diff) != 2:
+        print(
+            "error: --explain-diff needs exactly two report files: "
+            "--explain-diff OLD.json --explain-diff NEW.json",
+            file=stderr,
+        )
+        return EXIT_USAGE
+    old_path, new_path = args.explain_diff
+    try:
+        diff = scorechange_module.compare(old_path, new_path)
+    except scorechange_module.ScoreDiffError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    print(scorechange_module.render_score_diff(diff), file=stdout)
+    return EXIT_OK
+
+
+def _handle_ledger_merge(args, stdout, stderr) -> int:
+    """``--ledger-merge OTHER --ledger INTO``: dry run unless --merge-apply."""
+    if not args.ledger:
+        print("error: --ledger-merge needs --ledger FILE (the destination)", file=stderr)
+        return EXIT_USAGE
+    if os.path.abspath(args.ledger) == os.path.abspath(args.ledger_merge):
+        print("error: cannot merge a ledger into itself", file=stderr)
+        return EXIT_USAGE
+    if not os.path.exists(args.ledger_merge):
+        print(
+            f"error: ledger to merge not found: {args.ledger_merge}", file=stderr
+        )
+        return EXIT_USAGE
+    try:
+        left = ledger_module.open_ledger(args.ledger)
+    except ledger_module.LedgerError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    try:
+        try:
+            right = ledger_module.open_ledger(args.ledger_merge)
+        except ledger_module.LedgerError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        try:
+            result = ledgermerge_module.plan(left, right, prefer=args.merge_prefer)
+            if args.merge_apply:
+                ledgermerge_module.apply_merge(left, right, result)
+        except ledgermerge_module.MergeError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        finally:
+            right.close()
+    finally:
+        left.close()
+    if args.merge_json:
+        print(
+            json.dumps(result.as_dict(), indent=2, ensure_ascii=False), file=stdout
+        )
+    else:
+        print(ledgermerge_module.render_merge(result), file=stdout)
     return EXIT_OK
 
 
