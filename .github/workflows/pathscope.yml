@@ -32,6 +32,31 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Run the built-in self-test
         run: python3 path_detector.py --no-banner --self-test
+      - name: Check the environment
+        run: python3 path_detector.py --no-banner --doctor
+
+  install:
+    name: Installer smoke test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install into a throwaway prefix
+        run: |
+          ./install.sh --dry-run --no-path
+          PREFIX="$RUNNER_TEMP/pathscope" ./install.sh --no-path
+      - name: Run the installed launcher
+        run: |
+          "$RUNNER_TEMP/pathscope/bin/pathscope" --version
+          "$RUNNER_TEMP/pathscope/bin/pathscope" --no-banner --self-test
+          echo 'https://a.test/?file=../../etc/passwd' \
+            | "$RUNNER_TEMP/pathscope/bin/pathscope" --no-banner -q --format json \
+            | grep -q '"candidates": 1'
+      - name: Uninstall
+        run: PREFIX="$RUNNER_TEMP/pathscope" ./install.sh --uninstall
 
   triage:
     name: Triage a capture (optional)

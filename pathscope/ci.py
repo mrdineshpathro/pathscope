@@ -246,6 +246,97 @@ def _selftest_checks() -> List[tuple]:
         assert passes <= 1, passes
         assert "%25" in text, text
 
+    def scrub_redacts_secrets() -> None:
+        from . import scrub
+
+        secret = "ghp_" + "a" * 36
+        assert scrub.should_scrub("file", secret), "vendor token not detected"
+        marker = scrub.scrub_value(secret)
+        assert marker.startswith("<redacted:") and secret not in marker, marker
+        assert not scrub.should_scrub("file", "/etc/passwd"), "path wrongly scrubbed"
+
+    def playbooks_cover_rules() -> None:
+        from . import playbooks
+        from .rules import DEFAULT_BOOK
+
+        missing = playbooks.validate_playbook_coverage()
+        assert not missing, f"rules without a playbook: {missing}"
+        assert DEFAULT_BOOK.as_dict(), "empty rule book"
+
+    def bundle_is_reproducible() -> None:
+        import tempfile, os
+        from . import bundle, detector
+
+        request = sources.request_from_url(
+            "https://a.test/?file=../../etc/passwd", sources.SOURCE_URL, "--self-test"
+        )
+        report = detector.analyze_requests([request], detector.AnalysisOptions())
+        first = tempfile.mktemp(suffix=".zip")
+        second = tempfile.mktemp(suffix=".zip")
+        try:
+            bundle.build_bundle(first, report)
+            bundle.build_bundle(second, report)
+            with open(first, "rb") as handle:
+                left = handle.read()
+            with open(second, "rb") as handle:
+                right = handle.read()
+            assert left == right, "bundles differ byte-for-byte"
+        finally:
+            for path in (first, second):
+                if os.path.exists(path):
+                    os.unlink(path)
+
+    def ledger_roundtrip() -> None:
+        import tempfile, os
+        from . import ledger
+
+        path = tempfile.mktemp(suffix=".db")
+        try:
+            store = ledger.open_ledger(path)
+            store.record("fp-self-test", status="reviewed", host="a.test",
+                         parameter="file", rule="name-exact", reviewer="self-test")
+            assert "fp-self-test" in store.fingerprints(), "record not stored"
+            stats = store.stats()
+            assert stats["total"] == 1, stats
+            assert stats["by_status"] == {"reviewed": 1}, stats
+            assert stats["reviewers"] == ["self-test"], stats
+            store.close()
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def stream_is_bounded() -> None:
+        from . import detector, stream
+
+        text = "\n".join(f"https://h{i}.test/?file=../../x" for i in range(25))
+        result = stream.stream_text(text, detector.AnalysisOptions(), batch_size=10)
+        assert result.stats.batches == 3, result.stats.batches
+        assert result.report.requests_analyzed == 25, result.report.requests_analyzed
+        assert result.report.candidate_count == 25, result.report.candidate_count
+
+    def history_tracks_trends() -> None:
+        import tempfile, os
+        from . import detector, history
+
+        path = tempfile.mktemp(suffix=".json")
+        try:
+            for count in (3, 2):
+                requests = [
+                    sources.request_from_url(
+                        f"https://h{i}.test/?file=../../x", sources.SOURCE_URL, "t"
+                    )
+                    for i in range(count)
+                ]
+                report = detector.analyze_requests(requests, detector.AnalysisOptions())
+                history.append_run(path, history.run_record(report))
+            trend = history.analyze_history(history.load_history(path))
+            assert trend.runs == 2, trend.runs
+            assert trend.counts == [3, 2], trend.counts
+            assert len(trend.latest_resolved) == 1, trend.latest_resolved
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
     return [
         ("banner strings are exact", banner_exact),
         ("URLs are parsed locally", url_parse),
@@ -257,6 +348,12 @@ def _selftest_checks() -> List[tuple]:
         ("every renderer produces a report", report_renderers),
         ("HTML output escapes input", html_escapes),
         ("decoding is bounded", decode_bounded),
+        ("secret scrubbing redacts credentials", scrub_redacts_secrets),
+        ("every rule has a playbook", playbooks_cover_rules),
+        ("bundle export is reproducible", bundle_is_reproducible),
+        ("review ledger round-trips", ledger_roundtrip),
+        ("streaming is batched and bounded", stream_is_bounded),
+        ("run history tracks trends", history_tracks_trends),
     ]
 
 
@@ -291,10 +388,122 @@ def render_selftest(results: Sequence[Dict[str, object]]) -> str:
     return "\n".join(lines)
 
 
+def run_doctor() -> List[Dict[str, object]]:
+    """Environment checks for ``--doctor``: is this install usable here?
+
+    Unlike :func:`run_selftest` (which proves the *analysis* behaves), this
+    looks outward: interpreter, terminal, filesystem and optional features.
+    Every check is local; nothing is downloaded or resolved.
+    """
+    import os
+    import platform
+    import sqlite3
+    import sys
+    import tempfile
+
+    results: List[Dict[str, object]] = []
+
+    def report(name: str, ok: bool, detail: str = "") -> None:
+        results.append({"name": name, "passed": ok, "detail": detail, "error": ""})
+
+    version = platform.python_version()
+    report(
+        "python version",
+        sys.version_info >= (3, 8),
+        f"{version} ({platform.python_implementation()})",
+    )
+    report("platform", True, f"{platform.system()} {platform.release()} ({platform.machine()})")
+    report("executable", True, os.path.abspath(sys.executable))
+
+    # curses: the TUI needs it, everything else does not.
+    try:
+        import curses  # noqa: F401
+
+        has_curses = True
+    except ImportError:  # pragma: no cover - platform dependent
+        has_curses = False
+    report("curses (for --tui)", has_curses, "available" if has_curses else "unavailable")
+
+    tty = False
+    try:
+        tty = bool(sys.stdout.isatty() and sys.stdin.isatty())
+    except Exception:  # noqa: BLE001 - exotic streams
+        tty = False
+    report("interactive terminal", True, "yes" if tty else "no (fine for CI and pipes)")
+
+    # sqlite3 backs the review ledger; it is compiled into CPython normally.
+    try:
+        connection = sqlite3.connect(":memory:")
+        connection.execute("CREATE TABLE t (x INTEGER)")
+        connection.close()
+        report("sqlite3 (for --ledger)", True, f"SQLite {sqlite3.sqlite_version}")
+    except Exception as exc:  # noqa: BLE001
+        report("sqlite3 (for --ledger)", False, str(exc))
+
+    # A writable temp dir is needed for bundles, history and the ledger.
+    try:
+        handle = tempfile.NamedTemporaryFile(prefix="pathscope-doctor-", delete=True)
+        handle.write(b"ok")
+        handle.close()
+        report("temporary directory", True, tempfile.gettempdir())
+    except Exception as exc:  # noqa: BLE001
+        report("temporary directory", False, str(exc))
+
+    # zipfile backs --bundle. CPython can be built without zlib.
+    try:
+        import zipfile
+
+        buffer = tempfile.SpooledTemporaryFile()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("x.txt", "y")
+        report("zipfile with deflate (for --bundle)", True, "available")
+        buffer.close()
+    except Exception as exc:  # noqa: BLE001
+        report("zipfile with deflate (for --bundle)", False, str(exc))
+
+    # The bundled sources must be complete, not just importable.
+    import pathlib
+
+    package_dir = pathlib.Path(__file__).resolve().parent
+    expected = [
+        "cli", "detector", "rules", "sources", "report", "writers", "analytics",
+        "history", "ledger", "playbooks", "scrub", "stream", "bundle", "tui",
+    ]
+    missing = [name for name in expected if not (package_dir / f"{name}.py").is_file()]
+    report("package integrity", not missing, ", ".join(missing) or "all modules present")
+
+    # Nothing in the environment should make PathScope reach the network.
+    proxies = [key for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY") if os.environ.get(key)]
+    report(
+        "network configuration",
+        True,
+        "proxy variables set but never used" if proxies else "no networking code",
+    )
+    return results
+
+
+def render_doctor(results: Sequence[Dict[str, object]]) -> str:
+    """Human-readable ``--doctor`` output."""
+    lines = [f"{PROGRAM} environment check ({__version__})"]
+    for entry in results:
+        mark = "ok  " if entry["passed"] else "WARN"
+        detail = entry.get("detail") or entry.get("error") or ""
+        lines.append(f"  [{mark}] {entry['name']:<38} {detail}")
+    warnings = sum(1 for entry in results if not entry["passed"])
+    lines.append("")
+    if warnings:
+        lines.append(f"{warnings} check(s) need attention; PathScope can still run.")
+    else:
+        lines.append(f"All {len(results)} environment checks passed.")
+    return "\n".join(lines)
+
+
 __all__ = [
     "JUNIT_BANDS",
+    "render_doctor",
     "render_github_annotations",
     "render_junit",
     "render_selftest",
+    "run_doctor",
     "run_selftest",
 ]

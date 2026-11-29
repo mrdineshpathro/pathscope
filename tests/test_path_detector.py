@@ -1146,7 +1146,8 @@ class TestSafety(unittest.TestCase):
             "__future__", "argparse", "csv", "dataclasses", "io", "json", "os",
             "re", "sys", "typing", "unicodedata", "urllib.parse", "collections",
             "pathlib", "textwrap", "xml", "xml.etree", "xml.etree.ElementTree",
-            "base64", "copy", "hashlib", "html", "time",
+            "base64", "copy", "hashlib", "html", "time", "math", "sqlite3",
+            "zipfile", "curses", "platform", "shutil", "tempfile", "textwrap",
         }
         for path in project_modules():
             tree = ast.parse(path.read_text(encoding="utf-8"))

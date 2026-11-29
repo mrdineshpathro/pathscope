@@ -7,7 +7,7 @@
 **Passive, offline triage of URL and request parameters that may be worth
 reviewing for path-traversal risk.**
 
-[![Python](https://img.shields.io/badge/python-3.7%2B-blue)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
 [![Standard library](https://img.shields.io/badge/dependencies-none-brightgreen)](#requirements)
 [![Platform](https://img.shields.io/badge/platform-Kali%20Linux%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#requirements)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -32,7 +32,7 @@ reviewing for path-traversal risk.**
 1. [What it does](#what-it-does)
 2. [Safety model](#safety-model)
 3. [Requirements](#requirements)
-4. [Installation on Kali Linux](#installation-on-kali-linux)
+4. [Installation](#installation)
 5. [Inputs](#inputs)
 6. [Quick start](#quick-start)
 7. [Presets](#presets)
@@ -45,14 +45,23 @@ reviewing for path-traversal risk.**
 14. [CI integration](#ci-integration)
 15. [Scale and performance](#scale-and-performance)
 16. [Interactive HTML report](#interactive-html-report)
-17. [Exit codes](#exit-codes)
-16. [Detection rules](#detection-rules)
-17. [Configuration file](#configuration-file)
-18. [Tests](#tests)
-19. [Project layout](#project-layout)
-20. [Limitations](#limitations)
-21. [FAQ](#faq)
-22. [Authorization and legal](#authorization-and-legal)
+17. [Terminal reviewer](#terminal-reviewer)
+18. [Review ledger](#review-ledger)
+19. [Analysis dashboard](#analysis-dashboard)
+20. [Cross-source correlation](#cross-source-correlation)
+21. [Remediation playbooks](#remediation-playbooks)
+22. [Run history and trends](#run-history-and-trends)
+23. [Streaming stdin](#streaming-stdin)
+24. [Reproducible bundles](#reproducible-bundles)
+25. [Secret scrubbing](#secret-scrubbing)
+26. [Exit codes](#exit-codes)
+27. [Detection rules](#detection-rules)
+28. [Configuration file](#configuration-file)
+29. [Tests](#tests)
+30. [Project layout](#project-layout)
+31. [Limitations](#limitations)
+32. [FAQ](#faq)
+33. [Authorization and legal](#authorization-and-legal)
 
 ---
 
@@ -108,14 +117,82 @@ Additional hardening:
 
 | | |
 |---|---|
-| Python | 3.7 or newer (developed and tested on Python 3.11, which Kali ships) |
+| Python | 3.8 or newer (developed and tested on Python 3.11, which Kali ships) |
 | Packages | **none** — standard library only |
-| Privileges | ordinary user; **root is not required** |
+| Privileges | ordinary user; **root is not required** (the Docker image is unprivileged too) |
 | Network | **never used** |
 
 ---
 
-## Installation on Kali Linux
+## Installation
+
+PathScope is a single Python package with **no third-party dependencies**.
+Pick whichever line matches your box.
+
+### Kali / Debian / Ubuntu / macOS / WSL (one command)
+
+```sh
+git clone https://github.com/mrdineshpathro/pathscope
+cd pathscope
+./install.sh                  # installs into ~/.local
+```
+
+`install.sh` is POSIX `sh`, prints every action, and is safe to re-run:
+
+| Command | Effect |
+|---|---|
+| `./install.sh` | install to `~/.local`, add it to the PATH in `~/.profile`/`~/.zshrc` |
+| `PREFIX=/opt/pathscope sudo ./install.sh` | system-wide install |
+| `./install.sh --no-path` | install files but leave shell rc files alone |
+| `./install.sh --dry-run` | print what would happen, change nothing |
+| `./install.sh --uninstall` | remove the launcher and program files |
+
+It refuses to run on Python older than 3.8, verifies the copied sources import,
+and finishes with `pathscope --version`. Nothing is downloaded and no Python
+packages are installed.
+
+### Windows
+
+```bat
+git clone https://github.com/mrdineshpathro/pathscope
+cd pathscope
+install.cmd
+```
+
+Installs to `%LOCALAPPDATA%\PathScope`, adds `...\bin` to the **user** PATH (no
+admin rights needed) and writes a `pathscope.cmd` launcher. Options:
+`--no-path`, `--dry-run`, `--help`; override the location with
+`set PREFIX=D:\tools ^& install.cmd`.
+
+The terminal reviewer (`--tui`) needs `curses`; on Windows it is unavailable, and
+every other feature works unchanged (PathScope reports this clearly instead of
+crashing — see `pathscope --doctor`).
+
+### Docker (one line)
+
+```sh
+docker build -t pathscope .
+cat requests.txt | docker run --rm -i pathscope --stream
+docker run --rm -v "$PWD:/data:ro" pathscope -i /data/requests.txt --format json
+```
+
+The image is `python:3.12-slim`, runs as an unprivileged user, contains no
+scanners or networking tools, and has a `HEALTHCHECK` that runs `--self-test`.
+
+### Verify any install
+
+```sh
+pathscope --doctor      # interpreter, sqlite, zip, curses, package integrity
+pathscope --self-test   # 16 behavioural checks, no network access
+```
+
+### Manual (no install)
+
+```sh
+python3 path_detector.py --help
+```
+
+### Kali Linux notes
 
 Kali ships Python 3.11; there is nothing to install.
 
@@ -229,7 +306,7 @@ Example terminal output (values hidden):
 
 ```console
 $ python3 path_detector.py --url 'https://example.test/view?file=report.pdf'
-PathScope 2.2.0 - passive path-parameter triage
+PathScope 2.3.0 - passive path-parameter triage
 ----------------------------------------------------------------
 GitHub: https://github.com/mrdineshpathro
 Instagram: https://www.instagram.com/mr_dineshpatro
@@ -631,6 +708,319 @@ tickets and archives.
 
 ---
 
+## Terminal reviewer
+
+`--tui` turns a finished scan into a full-screen reviewer, so you can work
+through candidates without scrolling a terminal or opening a browser.
+
+```sh
+pathscope -i requests.txt --tui --ledger reviews.db
+```
+
+```
+┌ candidates ──────────────────┬ details ─────────────────────────────┐
+│*  1  71 HIGH file  a.test    │ #1 file                              │
+│   2  48 MED  download  b.test│ host        a.test                   │
+│   3  31 LOW  template  b.test│ location    query                    │
+│                              │ rule        name-exact               │
+│                              │ score       71/100 (high)            │
+│                              │ fingerprint ec274fecea647284         │
+│                              │ marked      yes                      │
+└──────────────────────────────┴──────────────────────────────────────┘
+ j/k move  / filter  c confidence  m mark  u unmark  s save  ? help  q quit
+```
+
+| Key | Action |
+|---|---|
+| `j` / `k`, arrows | move down / up |
+| `g` / `G` | first / last |
+| `PgUp` / `PgDn` | page |
+| `/` | filter by text (host, parameter, rule, fingerprint) |
+| `c` | cycle confidence filter: all → high → medium → low |
+| `m` / `u` | mark reviewed / unmark |
+| `s` | save marked fingerprints to `--ledger` |
+| `?` | help |
+| `q` | quit |
+
+The reviewer only *reads* the report and *writes* the ledger you name with
+`--ledger`. It never runs a scan, never sends a request, and refuses to start
+without a real terminal:
+
+```console
+$ pathscope --tui --url 'https://a.test/?file=/x' < /dev/null
+error: --tui needs an interactive terminal (stdin and stdout must be TTYs)
+```
+
+Marks are stored with a status (`--ledger-status reviewed|accepted|false-positive|resolved`),
+your name (`--reviewer`, default `$USER`) and an optional `--review-note`, so the
+ledger doubles as a record of who decided what.
+
+---
+
+## Review ledger
+
+`--ledger FILE` keeps reviews in a local SQLite database with a **full audit
+trail**: every mark, unmark, import and status change appends an event
+(who, what, when, why). Nothing leaves the file.
+
+```sh
+# Mark every current candidate as reviewed, with your name and a note
+pathscope -i requests.txt --ledger reviews.db --ledger-mark-all \
+          --reviewer dinesh --review-note "checked 2026-11-29"
+
+# Later runs hide what you already reviewed (and say so on stderr)
+pathscope -i requests.txt --ledger reviews.db
+
+# Show everything again
+pathscope -i requests.txt --ledger reviews.db --show-known
+```
+
+| Command | Purpose |
+|---|---|
+| `--ledger FILE` | use (or create) the ledger; hides reviewed fingerprints |
+| `--ledger-mark-all` | record every candidate currently reported |
+| `--ledger-status STATUS` | `reviewed` (default), `accepted`, `false-positive`, `resolved` |
+| `--reviewer NAME` | who is making the call (defaults to `$USER`) |
+| `--review-note TEXT` | free-text note stored with the event |
+| `--ledger-query TEXT` | search host/parameter/rule/status/reviewer/note and exit |
+| `--ledger-export FILE` | write `--baseline`/`--suppress` compatible JSON and exit |
+| `--import-ledger FILE` | import a 2.1 flat JSON ledger and exit |
+
+```console
+$ pathscope --ledger reviews.db --ledger-query dinesh
+PathScope ledger
+====================================================================================
+status           host        parameter   rule          reviewer  updated              fingerprint
+reviewed         a.test      file        name-exact    dinesh    2026-11-29T11:40:48Z ec274fecea647284
+```
+
+Two details that matter in practice:
+
+* **Hiding is never silent.** Even with `-q`, a run that dropped reviews prints
+  `N candidate(s) already reviewed ... (use --show-known to include)` to stderr,
+  so a script reading stdout cannot mistake "0 candidates" for a clean result.
+* **Export is lossless enough to share.** `--ledger-export` produces the same
+  fingerprint set `--suppress`/`--baseline` understood before 2.3, so existing
+  pipelines keep working.
+
+---
+
+## Analysis dashboard
+
+`--dashboard` answers "what am I looking at?" before you read individual rows.
+
+```sh
+pathscope -i requests.txt --dashboard
+```
+
+It prints score distribution, mean and percentiles, which locations fired, the
+most frequent parameters and rules, and **coverage gaps** — hosts that produced
+no candidate at all, which is often the more interesting half of a review.
+
+```console
+PathScope dashboard
+Requests analysed  : 3
+Parameters analysed: 6
+Candidates         : 4
+  high             : 1
+  medium           : 2
+  low              : 1
+Mean score         : 47.5/100
+Percentiles        : p50=48 p75=61 p90=66 p95=69 p99=71
+Locations          : query=4
+
+Most frequent candidates
+  download                         2
+
+Coverage gaps (hosts with no candidate)
+  clean.test
+```
+
+`--inventory` is the "most consuming endpoints" view: hosts and paths ranked by
+how many *distinct parameter names* they accept. High fan-out usually means a
+central handler worth reading first.
+
+```sh
+pathscope -i requests.txt --inventory
+```
+
+---
+
+## Cross-source correlation
+
+One request tells you what a parameter is called; many requests tell you what it
+is **for**. `--correlate` builds the parameter × host matrix and derives three
+views:
+
+* **shared parameters** — the same name on two or more hosts (a shared
+  component, a copied handler, or the same app on several deployments),
+* **clusters** — parameters that always appear on exactly the same host set,
+* **chained candidates** — a value that embeds *another* candidate, i.e. a
+  nested query string such as `?path=/view%3Ffile%3D%2Fa`. Both keys must be
+  candidates on the same host; the encoded inner key is decoded with the same
+  documented, bounded decode used everywhere else.
+
+```sh
+pathscope -i requests.txt --correlate
+```
+
+```console
+Parameter x host matrix:
+  download                     b.test x1
+  file                         a.test x2
+
+Shared across hosts (same component, different deployments?):
+  file                         a.test, b.test
+
+Chained candidates (a value embeds another candidate):
+  a.test: path -> file
+```
+
+Correlation reads **names only**. Values are decoded in memory to find nested
+keys and are never printed.
+
+---
+
+## Remediation playbooks
+
+Every rule ships with a playbook: what the signal means, how to confirm it by
+hand, how to fix it, and a reminder that this is a heuristic, not a vulnerability.
+
+```sh
+pathscope --list-playbooks                     # what exists
+pathscope -i requests.txt --playbook fix.md    # this run, as Markdown
+```
+
+The generated `fix.md` has one section per fired rule, ordered by best score, so
+the top of the file is the most useful thing to hand to a developer or paste
+into a ticket. Sections are self-contained: no server names beyond the ones you
+supplied, no values.
+
+---
+
+## Run history and trends
+
+`--history FILE` appends a compact record of each run — counts, bands, rules,
+settings and every candidate's **fingerprint and parameter name only**. Values
+are never written.
+
+```sh
+pathscope -i monday.txt  --history runs.json
+pathscope -i friday.txt  --history runs.json
+pathscope --trend runs.json
+```
+
+```console
+PathScope run trend
+====================================================================================
+Runs               : 2
+Candidates per run : 5, 3
+Sparkline          : █▃
+New per run        : 5, 1
+Resolved per run   : 0, 3
+New in last run    : upload_file
+Resolved in last   : file, download
+
+Per parameter (first -> last run, drift):
+  file            a.test  runs 1-2 (2x) drift -4
+```
+
+"Resolved" means a fingerprint that was present before and is gone now. That is
+a real signal (a fix, a removed parameter, or a renamed endpoint) and it is
+usually worth more than the count of new rows. The file keeps the last 2 000
+runs.
+
+---
+
+## Streaming stdin
+
+`--stream` is for pipelines that never end: `tail -f` a capture, a recon tool
+writing URLs as it finds them, or a list too large to hold in memory.
+
+```sh
+tail -f capture.log | pathscope --stream --stream-batch 500
+ffuf -o /dev/stdout ... | pathscope --stream
+grep -E '=/' urls.txt | pathscope --stream --format json --save-report out.json
+```
+
+Memory stays bounded: lines are read one at a time, analysed in batches, and
+only the merged report is retained. `--stream-json` emits one JSON object per
+batch (plus a final `{"complete": true, ...}`) for a parent process to consume.
+
+| Constraint | Reason |
+|---|---|
+| line-oriented input only | HAR/OpenAPI need random access; using `--stream` with them is a usage error |
+| one pass over stdin | a stream cannot be rewound |
+| `--stream` + `--url` is rejected | otherwise the URL would be silently ignored |
+| 5 000 000-line safety cap | runaway producers fail loudly instead of hanging |
+
+Exit codes follow the normal rules: `--stream` alone exits 0, and
+`--fail-on-findings` gates as usual. Emitting JSON never implies a gate.
+
+---
+
+## Reproducible bundles
+
+`--bundle FILE` writes one `.zip` you can attach to a ticket without leaking
+data. **Values are scrubbed unconditionally**, even if the run used
+`--show-values`.
+
+```sh
+pathscope -i requests.txt --bundle case-1234.zip
+pathscope --inspect-bundle case-1234.zip
+```
+
+```
+case-1234.zip
+├── manifest.json      tool/version/exit code/counts/settings/hashes
+├── report.json        the full machine-readable report
+├── report.md          the human-readable report
+├── playbook.md        remediation guide for the rules that fired
+├── environment.json   OS, Python, terminal-independent facts
+├── rules.json         effective rule weights
+├── config.json        the config used, when one was supplied
+└── README.txt         what this is and how to read it
+```
+
+Bundles are **byte-for-byte reproducible**: entry order, permissions and the
+timestamp are fixed (1980-01-01), so two runs on the same input produce
+identical archives and a hash in `manifest.json` is meaningful.
+
+---
+
+## Secret scrubbing
+
+Reports hide values by default. When you *do* need to see them
+(`--show-values`, usually while sharing a report), `--scrub` redacts anything
+credential-shaped:
+
+```sh
+pathscope -i requests.txt --show-values --scrub
+```
+
+```console
+file         a.test   query   71  HIGH   value <redacted:ba94fef9>
+access_token a.test   query   64  MED    value <redacted:5f308125>
+```
+
+A value is redacted when **either** holds:
+
+* the **name** looks sensitive (`token`, `secret`, `password`, `signature`,
+  `session`, `api_key`, `authorization`, …), or
+* the **value** looks like a credential: a known vendor prefix (`ghp_`,
+  `github_pat_`, `glpat-`, `sk_live_`, `AKIA`, `xoxb-`, `AIza`, `npm_`,
+  `-----BEGIN`, …), a long hex key, or a long high-entropy base64-ish string.
+
+The marker is `<redacted:sha256[:8]>`: it is **stable**, so the same secret
+shows the same marker in two reports (you can tell "same value" from "different
+value") without the value being recoverable. Ordinary paths (`/etc/passwd`,
+`report.pdf`) are not scrubbed — they are the analysis, not a secret.
+
+`--no-scrub` turns redaction off for the main report. Bundles still scrub; there
+is no flag that makes a bundle contain a credential.
+
+---
+
 ## Exit codes
 
 | Code | Meaning |
@@ -740,7 +1130,19 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
                          [--policy FILE|JSON] [--watch FILE] [--interval SECONDS]
                          [--self-test] [--ignore-param NAME] [--config FILE]
                          [--min-score N] [--max-decode-passes N]
-                         [--fail-on-findings]
+                         [--fail-on-findings] [--doctor]
+                         [--tui] [--ledger FILE]
+                         [--ledger-mark-all]
+                         [--ledger-status {reviewed,accepted,false-positive,resolved}]
+                         [--reviewer NAME] [--review-note TEXT]
+                         [--ledger-query TEXT] [--ledger-export FILE]
+                         [--import-ledger FILE]
+                         [--dashboard] [--inventory] [--correlate]
+                         [--playbook FILE] [--list-playbooks]
+                         [--history FILE] [--trend FILE]
+                         [--scrub | --no-scrub] [--bundle FILE]
+                         [--inspect-bundle FILE]
+                         [--stream] [--stream-batch N] [--stream-json]
 ```
 
 | Option | Description |
@@ -787,6 +1189,30 @@ python3 path_detector.py [-h] [--version] [--url URL] [-i FILE]
 | `--watch FILE` | Re-analyse a growing capture; print new candidates only. |
 | `--interval SECONDS` | Polling interval for `--watch` (default 2). |
 | `--self-test` | Run the built-in environment checks (exit 1 on failure). |
+| `--doctor` | Check this installation: interpreter, sqlite3, zipfile, curses, package files. |
+| `--tui` | Interactive terminal reviewer (needs a TTY and `--ledger`). |
+| `--ledger FILE` | SQLite review ledger; hides reviewed candidates and keeps an audit trail. |
+| `--ledger-mark-all` | Record every reported candidate in the ledger. |
+| `--ledger-status STATUS` | `reviewed` (default), `accepted`, `false-positive`, `resolved`. |
+| `--reviewer NAME` | Who is reviewing (default: `$USER`); written to the audit trail. |
+| `--review-note TEXT` | Note stored with the ledger event. |
+| `--ledger-query TEXT` | Search the ledger (host/parameter/rule/status/reviewer/note) and exit. |
+| `--ledger-export FILE` | Export review fingerprints in `--baseline` format and exit. |
+| `--import-ledger FILE` | Import a 2.1 flat JSON ledger and exit. |
+| `--dashboard` | Distribution, percentiles, frequent rules and coverage gaps. |
+| `--inventory` | Endpoints ranked by distinct parameter count. |
+| `--correlate` | Parameter × host matrix, shared parameters, clusters, chains. |
+| `--playbook FILE` | Write a Markdown remediation guide for this run. |
+| `--list-playbooks` | List the installed playbooks and exit. |
+| `--history FILE` | Append this run to a JSON history file (values never stored). |
+| `--trend FILE` | Analyse a history file and print the trend, then exit. |
+| `--scrub` | Redact credential-shaped values when `--show-values` is used. |
+| `--no-scrub` | Disable redaction in the main report (bundles always scrub). |
+| `--bundle FILE` | Write a reproducible, scrubbed `.zip` support bundle. |
+| `--inspect-bundle FILE` | Print a bundle's manifest and file list, then exit. |
+| `--stream` | Read line-oriented input from stdin with bounded memory. |
+| `--stream-batch N` | Analyse and report every N streamed requests (default 200). |
+| `--stream-json` | With `--stream`, emit one JSON object per batch. |
 | `-q, --quiet` | Suppress warnings and the stderr summary. |
 | `--no-color` | Disable colour on terminals. |
 | `--no-banner` | Suppress the startup banner. |
@@ -847,7 +1273,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/test_path_detector.py
 ```
 
-322 tests cover exactly the behaviours this tool promises:
+414 tests cover exactly the behaviours this tool promises:
 
 | Area | What is asserted |
 |---|---|
@@ -872,6 +1298,16 @@ python3 tests/test_path_detector.py
 | Tool exports | Postman, ZAP, mitmproxy, GraphQL, cookie jars (names only) |
 | Scale | dedupe modes, `--max-entries`, `--stats`, rate-limited progress |
 | Interactive | controls, escaping, self-containment, HTML-only enforcement |
+| Terminal reviewer | cursor/filter/mark state machine, headless curses render, no-TTY refusal |
+| Review ledger | record/forget/audit events, reviewed hiding, query, export, 2.1 import |
+| Dashboard | percentiles, bands, coverage gaps, inventory ranking |
+| Correlation | matrix, shared parameters, host clusters, encoded chains |
+| Playbooks | per-rule coverage, Markdown export, `--list-playbooks` |
+| History | append/load, no values stored, new/resolved, sparkline, corrupt file |
+| Streaming | batching, dedupe, comments/blanks, format rejection, line cap, JSON batches |
+| Bundles | layout, scrubbing, byte reproducibility, manifest roundtrip, bad zip |
+| Scrub | vendor prefixes, high-entropy values, name hints, stable markers, `--no-scrub` |
+| Packaging | `install.sh` POSIX-ness, dry run, unknown option, Dockerfile, `--doctor` |
 
 ---
 
@@ -900,8 +1336,24 @@ pathscope/
 │   ├── progress.py             # stderr progress (--progress)
 │   ├── writers.py              # Markdown / HTML / interactive HTML reports
 │   ├── cli.py                  # argument parsing, input merging, exit codes
+│   ├── tui.py                  # curses terminal reviewer (--tui)
+│   ├── ledger.py               # SQLite reviews + audit trail (--ledger)
+│   ├── analytics.py            # dashboard, inventory, correlation
+│   ├── playbooks.py            # per-rule remediation guidance
+│   ├── history.py              # run history, trends, sparklines
+│   ├── stream.py               # bounded-memory stdin analysis (--stream)
+│   ├── bundle.py               # reproducible, scrubbed support bundles
+│   ├── scrub.py                # credential-shaped value redaction
 │   └── __main__.py             # enables `python3 -m pathscope`
-├── tests/test_path_detector.py # unittest suite (offline)
+├── tests/
+│   ├── test_path_detector.py   # core suite (offline)
+│   ├── test_features.py        # end-to-end feature suite
+│   ├── test_features_v22.py    # 2.2 regression suite
+│   └── test_features_v23.py    # 2.3 feature suite (one class per feature)
+├── install.sh                  # POSIX one-command installer
+├── install.cmd                 # Windows installer
+├── Dockerfile                  # slim, unprivileged, --self-test healthcheck
+├── .dockerignore
 ├── assets/logo.svg             # original PathScope mark (route + magnifier)
 ├── README.md
 └── LICENSE
@@ -950,7 +1402,9 @@ No. PathScope only reads `log.entries[].request.url`, `queryString` and
 `postData`. No `curl`, no `requests`, no sockets.
 
 **Which Python versions work?**
-3.7+. The code avoids 3.8+ syntax; CI was run on 3.11 (Kali default).
+3.8 or newer. The installers enforce that at install time and `--doctor`
+reports the version it found. CI runs on 3.11 (the Kali default) and 3.12
+(the Docker image).
 
 **Why not regex configuration?**
 ReDoS risk and explainability. Literal terms are validated and predictable.

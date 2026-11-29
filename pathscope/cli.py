@@ -71,6 +71,14 @@ from .rules import (
     normalize_rule_id,
 )
 from .valueshape import describe_shapes
+from . import analytics as analytics_module
+from . import history as history_module
+from . import ledger as ledger_module
+from . import playbooks as playbooks_module
+from . import scrub as scrub_module
+from . import bundle as bundle_module
+from . import stream as stream_module
+from . import tui as tui_module
 from .sources import (
     INPUT_FORMAT_AUTO,
     INPUT_FORMATS,
@@ -415,6 +423,137 @@ def build_parser() -> argparse.ArgumentParser:
         "--self-test",
         action="store_true",
         help="run built-in environment checks and exit (1 if any fail)",
+    )
+
+    review = parser.add_argument_group("review workflow")
+    review.add_argument(
+        "--doctor",
+        action="store_true",
+        help="check this installation (interpreter, sqlite, zip, TUI) and exit",
+    )
+    review.add_argument(
+        "--tui",
+        action="store_true",
+        help="open an interactive terminal reviewer (needs a real terminal)",
+    )
+    review.add_argument(
+        "--ledger",
+        metavar="FILE",
+        help="SQLite review ledger: hides reviewed fingerprints and stores an audit trail",
+    )
+    review.add_argument(
+        "--ledger-mark-all",
+        action="store_true",
+        help="record every candidate in --ledger with --ledger-status",
+    )
+    review.add_argument(
+        "--ledger-status",
+        choices=("reviewed", "accepted", "false-positive", "resolved"),
+        default="reviewed",
+        # NOTE: default None in ``_USER_SET``; argparse fills "reviewed".
+        help="status recorded when marking (default: reviewed)",
+    )
+    review.add_argument(
+        "--reviewer",
+        metavar="NAME",
+        default="",
+        help="name recorded in the ledger audit trail (default: $USER)",
+    )
+    review.add_argument(
+        "--review-note",
+        metavar="TEXT",
+        default="",
+        help="note recorded with --mark-reviewed/--ledger-status",
+    )
+    review.add_argument(
+        "--ledger-query",
+        metavar="TEXT",
+        help="filter ledger reviews by host, parameter, rule or status and exit",
+    )
+    review.add_argument(
+        "--ledger-export",
+        metavar="FILE",
+        help="write the ledger as a --baseline compatible JSON file and exit",
+    )
+    review.add_argument(
+        "--import-ledger",
+        metavar="FILE",
+        help="import a 2.1 flat JSON ledger into --ledger and exit",
+    )
+
+    insight = parser.add_argument_group("analysis and reporting extras")
+    insight.add_argument(
+        "--dashboard",
+        action="store_true",
+        help="print score distribution, percentiles, coverage gaps and frequency",
+    )
+    insight.add_argument(
+        "--inventory",
+        action="store_true",
+        help="list endpoints by number of distinct parameters",
+    )
+    insight.add_argument(
+        "--correlate",
+        action="store_true",
+        help="show the parameter x host matrix, shared parameters and chains",
+    )
+    insight.add_argument(
+        "--playbook",
+        metavar="FILE",
+        help="write a Markdown remediation guide for this run",
+    )
+    insight.add_argument(
+        "--list-playbooks",
+        action="store_true",
+        help="list the remediation playbooks and exit",
+    )
+    insight.add_argument(
+        "--history",
+        metavar="FILE",
+        help="append this run to a JSON history file (values are never stored)",
+    )
+    insight.add_argument(
+        "--trend",
+        metavar="FILE",
+        help="analyse a JSON history file and print the trend, then exit",
+    )
+    scrub_group = insight.add_mutually_exclusive_group()
+    scrub_group.add_argument(
+        "--scrub",
+        action="store_true",
+        help="redact credential-shaped values when --show-values is used",
+    )
+    scrub_group.add_argument(
+        "--no-scrub",
+        action="store_true",
+        help="never redact values (bundle exports still scrub)",
+    )
+    insight.add_argument(
+        "--bundle",
+        metavar="FILE",
+        help="write a reproducible, scrubbed support bundle (.zip)",
+    )
+    insight.add_argument(
+        "--inspect-bundle",
+        metavar="FILE",
+        help="print the manifest of a bundle written by --bundle and exit",
+    )
+    insight.add_argument(
+        "--stream",
+        action="store_true",
+        help="read stdin line by line with bounded memory (URL lists and recon)",
+    )
+    insight.add_argument(
+        "--stream-batch",
+        type=int,
+        default=200,
+        metavar="N",
+        help="report every N streamed requests (default: 200)",
+    )
+    insight.add_argument(
+        "--stream-json",
+        action="store_true",
+        help="with --stream, emit one JSON object per batch instead of text",
     )
     return parser
 
@@ -772,6 +911,80 @@ def _handle_init_policy(args, stderr) -> int:
     return EXIT_OK
 
 
+def _handle_ledger_admin(args, stdout, stderr) -> int:
+    """--ledger-query / --ledger-export / --import-ledger (no analysis)."""
+    if not args.ledger:
+        print("error: --ledger-query, --ledger-export and --import-ledger "
+              "need --ledger FILE", file=stderr)
+        return EXIT_USAGE
+    try:
+        ledger = ledger_module.open_ledger(args.ledger)
+    except ledger_module.LedgerError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    try:
+        if args.import_ledger:
+            try:
+                with open(args.import_ledger, "r", encoding="utf-8-sig") as handle:
+                    payload = json.load(handle)
+            except OSError as exc:
+                print(f"error: cannot read '{args.import_ledger}': "
+                      f"{exc.strerror or exc}", file=stderr)
+                return EXIT_USAGE
+            except json.JSONDecodeError as exc:
+                print(f"error: '{args.import_ledger}' is not valid JSON: {exc.msg}",
+                      file=stderr)
+                return EXIT_USAGE
+            try:
+                count = ledger.import_json_ledger(payload, reviewer=args.reviewer)
+            except ledger_module.LedgerError as exc:
+                print(f"error: {exc}", file=stderr)
+                return EXIT_USAGE
+            print(f"imported {count} review(s) into {args.ledger}", file=stderr)
+            return EXIT_OK
+        if args.ledger_export:
+            payload = ledger.to_baseline_payload()
+            try:
+                with open(args.ledger_export, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(payload, handle, indent=2)
+                    handle.write("\n")
+            except OSError as exc:
+                print(f"error: cannot write '{args.ledger_export}': "
+                      f"{exc.strerror or exc}", file=stderr)
+                return EXIT_USAGE
+            print(
+                f"exported {len(payload['suppressions'])} review(s) to "
+                f"{args.ledger_export}",
+                file=stderr,
+            )
+            return EXIT_OK
+        # --ledger-query TEXT: substring match across the useful columns.
+        needle = (args.ledger_query or "").strip().lower()
+        reviews = [
+            review
+            for review in ledger.all_reviews()
+            if not needle
+            or needle in review.host.lower()
+            or needle in review.parameter.lower()
+            or needle in review.rule.lower()
+            or needle in review.status.lower()
+            or needle in review.reviewer.lower()
+            or needle in review.note.lower()
+            or needle in review.fingerprint.lower()
+        ]
+        print(render_ledger_query(reviews), file=stdout)
+        return EXIT_OK
+    finally:
+        ledger.close()
+
+
+def _reviewer_name(args) -> str:
+    """Resolve --reviewer, falling back to the OS user without leaking it."""
+    if args.reviewer:
+        return args.reviewer
+    return os.environ.get("USER") or os.environ.get("USERNAME") or ""
+
+
 def _validate_float_interval(parser, args) -> None:
     if args.interval <= 0:
         parser.error("--interval must be a positive number of seconds")
@@ -806,6 +1019,41 @@ def run(
         results = ci_module.run_selftest()
         print(ci_module.render_selftest(results), file=stdout)
         return EXIT_OK if all(entry["passed"] for entry in results) else EXIT_FINDINGS
+    if args.doctor:
+        results = ci_module.run_doctor()
+        print(ci_module.render_doctor(results), file=stdout)
+        return EXIT_OK if all(entry["passed"] for entry in results) else EXIT_FINDINGS
+    if args.list_playbooks:
+        print(f"{PROGRAM} remediation playbooks", file=stdout)
+        for line in playbooks_module.describe_all():
+            print(line, file=stdout)
+        return EXIT_OK
+    if args.trend:
+        try:
+            history_doc = history_module.load_history(args.trend)
+        except history_module.HistoryError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        print(render_trend(history_module.analyze_history(history_doc)), file=stdout)
+        return EXIT_OK
+    if args.inspect_bundle:
+        try:
+            manifest = bundle_module.read_manifest(args.inspect_bundle)
+            members = bundle_module.list_bundle(args.inspect_bundle)
+        except bundle_module.BundleError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        print(f"{PROGRAM} bundle: {args.inspect_bundle}", file=stdout)
+        for key in sorted(manifest):
+            print(f"  {key:<22} {manifest[key]}", file=stdout)
+        print(f"  {'members':<22} {', '.join(sorted(members))}", file=stdout)
+        return EXIT_OK
+    if (
+        args.ledger_query is not None
+        or args.ledger_export
+        or args.import_ledger
+    ):
+        return _handle_ledger_admin(args, stdout, stderr)
 
     config, error = _apply_preset_and_config(args)
     if error:
@@ -876,6 +1124,30 @@ def run(
 
     options = _build_options(args, config, book)
 
+    # -- 2.3 flag validation ---------------------------------------------
+    if args.stream_batch < 1:
+        parser.error("--stream-batch must be at least 1")
+    if args.tui:
+        if not tui_module.available():
+            print(
+                "error: --tui needs an interactive terminal "
+                "(stdin and stdout must be TTYs)",
+                file=stderr,
+            )
+            return EXIT_USAGE
+        if not args.ledger:
+            print("error: --tui needs --ledger FILE to save reviews", file=stderr)
+            return EXIT_USAGE
+    if "--ledger-status" in argv_list and not args.ledger:
+        print("error: --ledger-status needs --ledger FILE", file=stderr)
+        return EXIT_USAGE
+    if "--review-note" in argv_list and not args.ledger:
+        print("error: --review-note needs --ledger FILE", file=stderr)
+        return EXIT_USAGE
+    if args.ledger_mark_all and not args.ledger:
+        print("error: --ledger-mark-all needs --ledger FILE", file=stderr)
+        return EXIT_USAGE
+
     # -- watch mode ------------------------------------------------------
     if args.watch:
         _validate_float_interval(parser, args)
@@ -897,6 +1169,9 @@ def run(
             print(f"error: {exc}", file=stderr)
             return EXIT_USAGE
         return EXIT_OK
+
+    if args.stream:
+        return _run_stream(args, options, stdout, stderr, stdin_text)
 
     needs_stdin = "-" in args.input
     if stdin_text is None and needs_stdin:
@@ -950,6 +1225,32 @@ def run(
             for index, finding in enumerate(report_data.findings, start=1):
                 finding.index = index
         colors = Palette(supports_color(stdout) and not args.no_color)
+        ledger_store = None
+        if args.ledger:
+            try:
+                ledger_store = ledger_module.open_ledger(args.ledger)
+            except ledger_module.LedgerError as exc:
+                print(f"error: {exc}", file=stderr)
+                return EXIT_USAGE
+        hidden = 0
+        # The TUI shows reviewed rows *marked* rather than hiding them, so the
+        # reviewer can see and undo a previous decision.
+        if ledger_store is not None and not args.show_known and not args.tui:
+            hidden = _hide_reviewed(report_data, ledger_store)
+            if hidden:
+                # Never silent: the user must know results were filtered even
+                # with --quiet (a script reading stdout would otherwise see
+                # "0 candidates" and draw the wrong conclusion).
+                print(
+                    f"pathscope: {hidden} candidate(s) already reviewed "
+                    f"in {args.ledger} (use --show-known to include)",
+                    file=stderr,
+                )
+        should_scrub = not args.no_scrub and (
+            args.scrub or args.bundle or args.playbook or args.dashboard
+        )
+        if should_scrub:
+            report_data = scrub_module.scrub_report(report_data)
         if args.github_annotations:
             rendered = ci_module.render_github_annotations(report_data)
         elif args.summary_only:
@@ -967,6 +1268,17 @@ def run(
         stdout.write("\n")
     stdout.flush()
 
+    # -- 2.3 insight views (printed after the main report) ----------------
+    if args.dashboard and not args.summary_only:
+        print("", file=stdout)
+        print(render_dashboard(report_data, loaded.requests, colors), file=stdout)
+    if args.inventory:
+        print("", file=stdout)
+        print(render_inventory(loaded.requests), file=stdout)
+    if args.correlate:
+        print("", file=stdout)
+        print(render_correlation(report_data, loaded.requests), file=stdout)
+
     if args.save_report:
         try:
             kind = write_report(
@@ -982,6 +1294,69 @@ def run(
                 file=stderr,
             )
 
+    if args.playbook:
+        try:
+            markdown = playbooks_module.render_playbook_markdown(report_data)
+            with open(args.playbook, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(markdown)
+            if not markdown.endswith("\n"):
+                handle.write("\n")
+        except OSError as exc:
+            print(f"error: cannot write playbook: {exc.strerror or exc}", file=stderr)
+            return EXIT_USAGE
+        if not quiet:
+            print(f"pathscope: wrote remediation playbook to {args.playbook}", file=stderr)
+
+    if args.bundle:
+        try:
+            manifest = bundle_module.build_bundle(
+                args.bundle,
+                report_data,
+                exit_code=EXIT_OK,
+                settings={
+                    "min_score": config.min_score,
+                    "name_lang": ",".join(config.name_lang),
+                    "format": args.output_format,
+                },
+            )
+        except bundle_module.BundleError as exc:
+            print(f"error: cannot write bundle: {exc}", file=stderr)
+            return EXIT_USAGE
+        except OSError as exc:
+            print(f"error: cannot write bundle: {exc.strerror or exc}", file=stderr)
+            return EXIT_USAGE
+        if not quiet:
+            print(
+                f"pathscope: wrote bundle {args.bundle} "
+                f"({len(manifest.get('files', []))} files, values scrubbed)",
+                file=stderr,
+            )
+
+    if args.history:
+        try:
+            record = history_module.run_record(
+                report_data,
+                label=" ".join(argv_list) if argv_list else "",
+                settings={
+                    "min_score": config.min_score,
+                    "format": args.output_format,
+                    "preset": args.preset or "",
+                },
+            )
+            document = history_module.append_run(args.history, record)
+        except history_module.HistoryError as exc:
+            print(f"error: cannot update history: {exc}", file=stderr)
+            return EXIT_USAGE
+        except OSError as exc:
+            print(f"error: cannot update history: {exc.strerror or exc}", file=stderr)
+            return EXIT_USAGE
+        if not quiet:
+            print(
+                f"pathscope: appended run to {args.history} "
+                f"({len(document.get('runs', []))} run(s) kept)",
+                file=stderr,
+            )
+
     if args.mark_reviewed:
         ledger = _read_mark_reviewed(args.mark_reviewed)
         for finding in report_data.findings:
@@ -992,6 +1367,77 @@ def run(
         code = _write_reviewed(args.mark_reviewed, ledger, stderr)
         if code != EXIT_OK:
             return code
+
+    if args.ledger_mark_all and ledger_store is not None:
+        try:
+            written = ledger_store.record_findings(
+                report_data.findings,
+                status=args.ledger_status,
+                reviewer=_reviewer_name(args),
+                note=args.review_note,
+            )
+        except ledger_module.LedgerError as exc:
+            print(f"error: ledger write failed: {exc}", file=stderr)
+            return EXIT_USAGE
+        if not quiet:
+            print(
+                f"pathscope: recorded {written} review(s) in {args.ledger}",
+                file=stderr,
+            )
+
+    # -- 2.3 terminal reviewer --------------------------------------------
+    if args.tui and ledger_store is not None:
+        reviewed_at_start = ledger_store.fingerprints()
+        # Rows already in the ledger start *marked*, so `s` is a no-op until
+        # the reviewer changes something; the audit trail records only diffs.
+        state = tui_module.build_state(report_data)
+        state.marked = {f.fingerprint for f in report_data.findings
+                        if f.fingerprint in reviewed_at_start}
+        screen = tui_module.ReviewScreen(state)
+        try:
+            screen.open()
+        except tui_module.TuiUnavailable as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        try:
+            def _save(fingerprints):
+                wanted = set(fingerprints)
+                changed = 0
+                for fingerprint in sorted(wanted - reviewed_at_start):
+                    ledger_store.record(
+                        fingerprint,
+                        status=args.ledger_status,
+                        reviewer=_reviewer_name(args),
+                        note=args.review_note,
+                    )
+                    changed += 1
+                # Unmarked rows are removed from the ledger, but the audit
+                # trail keeps the "forgotten" event.
+                for fingerprint in sorted(reviewed_at_start - wanted):
+                    if ledger_store.forget(
+                        fingerprint,
+                        reviewer=_reviewer_name(args),
+                        note=args.review_note or "unmarked in --tui",
+                    ):
+                        changed += 1
+                return changed
+
+            screen.run(save=_save)
+            changed = len(state.marked - reviewed_at_start) + len(
+                reviewed_at_start - state.marked
+            )
+        except ledger_module.LedgerError as exc:
+            print(f"error: ledger write failed: {exc}", file=stderr)
+            return EXIT_USAGE
+        finally:
+            screen.close()
+            ledger_store.close()
+            ledger_store = None
+        print(
+            f"pathscope: {len(state.marked)} fingerprint(s) marked, "
+            f"{changed} ledger change(s) in {args.ledger}",
+            file=stderr,
+        )
 
     if args.stats:
         stats = report_data.stats
@@ -1015,6 +1461,9 @@ def run(
                 "pathscope: candidates are for manual review, not confirmed vulnerabilities",
                 file=stderr,
             )
+
+    if ledger_store is not None:
+        ledger_store.close()
 
     # -- gates: --policy first (more specific), then --fail-on-findings --
     if policy is not None:
@@ -1085,3 +1534,282 @@ __all__ = [
     "EXIT_INTERNAL",
     "EXIT_INTERRUPTED",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Renderers for the 2.3 insight views
+# ---------------------------------------------------------------------------
+def render_dashboard(report_data, requests=(), colors: Optional[Palette] = None) -> str:
+    """``--dashboard``: distribution, percentiles, gaps and frequency."""
+    colors = colors or Palette(False)
+    view = analytics_module.dashboard(report_data, requests)
+    lines = [colors.paint("bold", "PathScope dashboard")]
+    lines.append(f"Requests analysed  : {view.requests}")
+    lines.append(f"Parameters analysed: {view.parameters}")
+    lines.append(f"Candidates         : {view.findings}")
+    for band in analytics_module.BANDS:
+        lines.append(f"  {band:<7}          : {view.bands.get(band, 0)}")
+    if view.scores:
+        lines.append(f"Mean score         : {view.mean_score:.1f}/100")
+        percentiles = " ".join(
+            f"p{rank}={value:.0f}" if value is not None else f"p{rank}=n/a"
+            for rank, value in view.percentiles.items()
+        )
+        lines.append(f"Percentiles        : {percentiles}")
+    if view.locations:
+        lines.append(
+            "Locations          : "
+            + ", ".join(f"{name}={count}" for name, count in sorted(view.locations.items()))
+        )
+    if view.frequent:
+        lines.append("")
+        lines.append(colors.paint("bold", "Most frequent candidates"))
+        for name, count in view.frequent:
+            lines.append(f"  {name:<32} {count}")
+    if view.rules:
+        lines.append("")
+        lines.append(colors.paint("bold", "Rules that fired"))
+        for rule, count in sorted(view.rules.items(), key=lambda item: (-item[1], item[0])):
+            lines.append(f"  {rule:<32} {count}")
+    if view.coverage_gaps:
+        lines.append("")
+        lines.append(colors.paint("bold", "Coverage gaps (hosts with no candidate)"))
+        for host in view.coverage_gaps[:analytics_module.MAX_TABLE_ROWS]:
+            lines.append(f"  {host}")
+    lines.append("")
+    lines.append(colors.paint("grey", "Candidates for manual review only; counts are not risk ratings."))
+    return "\n".join(lines)
+
+
+def render_inventory(requests) -> str:
+    """``--inventory``: endpoints ordered by distinct parameters."""
+    entries = analytics_module.inventory(requests)
+    lines = ["PathScope endpoint inventory", "=" * 84]
+    lines.append(f"{len(entries)} endpoint(s), busiest first (distinct parameters):")
+    lines.append("")
+    for entry in entries[: analytics_module.MAX_TABLE_ROWS]:
+        names = ", ".join(entry.parameters) if entry.parameters else "-"
+        lines.append(f"  {entry.weight:>2}  {entry.method:<6} {entry.host:<24} {entry.resource}")
+        lines.append(f"      parameters: {names[:150]}")
+    if len(entries) > analytics_module.MAX_TABLE_ROWS:
+        lines.append(f"  ... {len(entries) - analytics_module.MAX_TABLE_ROWS} more endpoint(s)")
+    return "\n".join(lines)
+
+
+def render_correlation(report_data, requests=()) -> str:
+    """``--correlate``: matrix, shared parameters and chains."""
+    view = analytics_module.correlate(report_data, requests)
+    lines = ["PathScope cross-source correlation", "=" * 84]
+    if not view.matrix:
+        lines.append("No candidates to correlate.")
+        return "\n".join(lines)
+    lines.append("")
+    lines.append("Parameter x host matrix:")
+    for name, row in sorted(view.matrix.items()):
+        counts = ", ".join(f"{host} x{count}" for host, count in sorted(row.items()))
+        lines.append(f"  {name:<28} {counts}")
+    if view.shared:
+        lines.append("")
+        lines.append("Shared across hosts (same component, different deployments?):")
+        for name, hosts in view.shared[: analytics_module.MAX_TABLE_ROWS]:
+            lines.append(f"  {name:<28} {', '.join(hosts)}")
+    if view.clusters:
+        lines.append("")
+        lines.append("Clusters (parameters sharing the same host set):")
+        for signature, members in sorted(view.clusters.items()):
+            lines.append(f"  [{signature}] {', '.join(members)}")
+    if view.chained:
+        lines.append("")
+        lines.append("Chained candidates (a value embeds another candidate):")
+        for outer, inner, host in view.chained[: analytics_module.MAX_TABLE_ROWS]:
+            lines.append(f"  {host}: {outer} -> {inner}")
+    return "\n".join(lines)
+
+
+def render_trend(trend) -> str:
+    """``--trend``: counts, new/resolved and per-parameter history."""
+    lines = ["PathScope run trend", "=" * 84]
+    if not trend.runs:
+        lines.append("The history file contains no runs yet.")
+        return "\n".join(lines)
+    spark = history_module.sparkline(trend.counts)
+    lines.append(f"Runs               : {trend.runs}")
+    lines.append(f"Candidates per run : {', '.join(str(c) for c in trend.counts)}")
+    if spark:
+        lines.append(f"Sparkline          : {spark}")
+    lines.append(f"New per run        : {', '.join(str(c) for c in trend.new_per_run)}")
+    lines.append(f"Resolved per run   : {', '.join(str(c) for c in trend.resolved_per_run)}")
+    if trend.latest_new:
+        lines.append("New in last run    : " + ", ".join(trend.latest_new[:20]))
+    if trend.latest_resolved:
+        lines.append("Resolved in last   : " + ", ".join(trend.latest_resolved[:20]))
+    lines.append("")
+    lines.append("Per parameter (first -> last run, drift):")
+    for entry in sorted(
+        trend.parameters.values(), key=lambda item: (-item.runs_seen, item.parameter)
+    )[: analytics_module.MAX_TABLE_ROWS]:
+        drift = f"{entry.drift:+d}" if entry.drift else "0"
+        lines.append(
+            f"  {entry.parameter:<24} {entry.host:<24} "
+            f"runs {entry.first_run}-{entry.last_run} ({entry.runs_seen}x) drift {drift}"
+        )
+    if trend.busiest_hosts:
+        lines.append("")
+        lines.append("Busiest hosts (total appearances):")
+        for host, count in trend.busiest_hosts:
+            lines.append(f"  {host:<32} {count}")
+    return "\n".join(lines)
+
+
+def render_ledger_query(reviews) -> str:
+    """``--ledger-query``: a table of matching reviews."""
+    lines = ["PathScope ledger", "=" * 84]
+    if not reviews:
+        lines.append("No reviews matched.")
+        return "\n".join(lines)
+    lines.append(
+        f"{'status':<16} {'host':<22} {'parameter':<20} {'rule':<18} "
+        f"{'reviewer':<12} {'updated':<20} fingerprint"
+    )
+    for review in reviews[: analytics_module.MAX_TABLE_ROWS]:
+        lines.append(
+            f"{review.status:<16} {review.host[:22]:<22} {review.parameter[:20]:<20} "
+            f"{review.rule[:18]:<18} {review.reviewer[:12]:<12} "
+            f"{review.updated_at:<20} {review.fingerprint}"
+        )
+    if len(reviews) > analytics_module.MAX_TABLE_ROWS:
+        lines.append(f"... {len(reviews) - analytics_module.MAX_TABLE_ROWS} more")
+    return "\n".join(lines)
+
+
+def _hide_reviewed(report_data, ledger) -> int:
+    """Drop findings whose fingerprint is already in the ledger.
+
+    Returns the number hidden. The audit trail in the ledger is untouched;
+    this only affects what this run prints.
+    """
+    reviewed = ledger.fingerprints()
+    if not reviewed:
+        return 0
+    kept = [f for f in report_data.findings if f.fingerprint not in reviewed]
+    hidden = len(report_data.findings) - len(kept)
+    if hidden:
+        report_data.findings = kept
+        for index, finding in enumerate(report_data.findings, start=1):
+            finding.index = index
+        report_data.known_count = int(getattr(report_data, "known_count", 0)) + hidden
+    return hidden
+
+
+def _run_stream(args, options, stdout, stderr, stdin_text) -> int:
+    """``--stream``: bounded-memory analysis of a piped line list."""
+    if args.url:
+        print(
+            "error: --stream reads from stdin; drop --url or pass the URL on stdin",
+            file=stderr,
+        )
+        return EXIT_USAGE
+    if stdin_text is None:
+        try:
+            stream_module.check_streamable(args.input_format)
+        except stream_module.StreamError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        if not stream_module.stdin_is_a_pipe():
+            print(
+                "error: --stream reads URLs/recon lines from stdin; pipe into it "
+                "or pass --input -",
+                file=stderr,
+            )
+            return EXIT_USAGE
+
+    def emit(batch_number, cumulative):
+        if not args.stream_json:
+            print(
+                f"pathscope: batch {batch_number}: "
+                f"{cumulative.requests_analyzed} request(s), "
+                f"{cumulative.candidate_count} candidate(s)",
+                file=stderr,
+            )
+            return
+        payload = {
+            "batch": batch_number,
+            "requests": cumulative.requests_analyzed,
+            "candidates": cumulative.candidate_count,
+            "findings": [finding.as_dict() for finding in cumulative.findings],
+        }
+        stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        stdout.flush()
+
+    try:
+        if stdin_text is not None:
+            result = stream_module.stream_text(
+                stdin_text, options, batch_size=args.stream_batch, on_batch=emit
+            )
+        else:
+            result = stream_module.stream_stdin(
+                options, batch_size=args.stream_batch, on_batch=emit
+            )
+    except stream_module.StreamError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=stderr)
+        return EXIT_INTERRUPTED
+
+    if args.stream_json:
+        stdout.write(
+            json.dumps(
+                {
+                    "complete": True,
+                    "requests": result.report.requests_analyzed,
+                    "candidates": result.report.candidate_count,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        # Machine-readable output never implies a gate; only --fail-on-findings does.
+        return EXIT_FINDINGS if (args.fail_on_findings and result.report.new_count) else EXIT_OK
+
+    if not args.quiet:
+        for warning in result.warnings:
+            print(f"warning: {warning}", file=stderr)
+    colors = Palette(supports_color(stdout) and not args.no_color)
+    rendered = stream_module.render_stream_summary(result, colors)
+    print(rendered, file=stdout)
+
+    if args.save_report:
+        try:
+            write_report(args.save_report, result.report, interactive=args.interactive)
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot write report: {exc}", file=stderr)
+            return EXIT_USAGE
+    if args.ledger:
+        try:
+            ledger = ledger_module.open_ledger(args.ledger)
+        except ledger_module.LedgerError as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_USAGE
+        try:
+            if args.ledger_mark_all:
+                ledger.record_findings(
+                    result.report.findings,
+                    status=args.ledger_status,
+                    reviewer=_reviewer_name(args),
+                    note=args.review_note,
+                )
+        except ledger_module.LedgerError as exc:
+            print(f"error: ledger write failed: {exc}", file=stderr)
+            return EXIT_USAGE
+        finally:
+            ledger.close()
+    if not args.quiet:
+        print(
+            "pathscope: candidates are for manual review, not confirmed vulnerabilities",
+            file=stderr,
+        )
+    if args.fail_on_findings and result.report.new_count:
+        return EXIT_FINDINGS
+    return EXIT_OK
+

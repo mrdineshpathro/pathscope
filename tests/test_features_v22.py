@@ -603,7 +603,8 @@ class TestJUnitAndAnnotations(unittest.TestCase):
     def test_self_test_passes(self):
         code, out, _err = run_inprocess("--no-banner", "-q", "--self-test")
         self.assertEqual(code, 0)
-        self.assertIn("All 10 checks passed", out)
+        # the menu grew in 2.3; assert the shape, not a hard-coded count
+        self.assertRegex(out, r"All \d+ checks passed")
         self.assertIn("[ok  ]", out)
 
     def test_self_test_result_list(self):
@@ -1320,6 +1321,9 @@ class TestConfigPlumbing(unittest.TestCase):
             "hashlib", "time", "unicodedata", "urllib", "io", "csv", "html",
             "xml", "xml.sax", "xml.sax.saxutils", "base64", "collections",
             "pathlib", "textwrap", "copy", "datetime", "__future__",
+            # 2.3 additions
+            "math", "sqlite3", "zipfile", "curses", "platform", "shutil",
+            "tempfile",
         }
         for name in (
             "rules", "naming", "valueshape", "policy", "ci", "watch",
